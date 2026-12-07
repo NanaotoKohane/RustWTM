@@ -216,25 +216,40 @@ const WRITE_RIGHTS: u32 = 0x0002 // FILE_WRITE_DATA, FILE_ADD_FILE
     | 0x1000_0000 // GENERIC_ALL
     | 0x4000_0000; // GENERIC_WRITE
 
-/// Whether only trusted principals (and the owner, through CREATOR OWNER or
-/// OWNER RIGHTS) are allowed any of `rights`; entries that only pass on to
-/// what is created inside count when `inherited_only` says so. A missing
-/// DACL lets everyone do anything; unusual kinds of allow entries count as
-/// untrusted.
+/// What makes an object fail [`guarded`]. A SID points into the security
+/// descriptor it was read from and is valid only while that is.
+enum Fault {
+    /// The owner is not one `trusted` accepts.
+    Owner(PSID),
+    /// No DACL: everyone may do anything.
+    NoDacl,
+    /// The DACL or one of its entries could not be read.
+    Unreadable,
+    /// An allow entry of a kind not judged (e.g. an object or callback ACE).
+    UnusualEntry,
+    /// This account or group is allowed some of the rights.
+    Allowed(PSID),
+}
+
+/// The first entry of `dacl` that lets someone untrusted have any of
+/// `rights`, or `None` when only trusted principals (and the owner, through
+/// CREATOR OWNER or OWNER RIGHTS) may. Entries that only pass on to what is
+/// created inside count when `inherited_only` says so. A missing DACL lets
+/// everyone do anything; unusual kinds of allow entries count as untrusted.
 ///
 /// # Safety
 /// `dacl` must be null or point to a valid ACL.
-unsafe fn only_trusted_may(
+unsafe fn first_fault(
     dacl: *const ACL,
     rights: u32,
     inherited_only: bool,
     trusted: &impl Fn(PSID) -> bool,
-) -> bool {
+) -> Option<Fault> {
     const INHERIT_ONLY: u8 = 0x08;
     const ACCESS_ALLOWED: u8 = 0;
     const DENIED: [u8; 4] = [1, 6, 10, 12];
     if dacl.is_null() {
-        return false;
+        return Some(Fault::NoDacl);
     }
     let mut size = ACL_SIZE_INFORMATION::default();
     // SAFETY: `dacl` is valid; `size` is writable and its size is passed.
@@ -247,34 +262,35 @@ unsafe fn only_trusted_may(
         )
     };
     if read.is_err() {
-        return false;
+        return Some(Fault::Unreadable);
     }
-    (0..size.AceCount).all(|i| {
+    (0..size.AceCount).find_map(|i| {
         let mut ace = std::ptr::null_mut();
         // SAFETY: `i` is below the ACL's entry count; every entry starts
         // with an ACE_HEADER, and an allow entry is an ACCESS_ALLOWED_ACE
         // whose SID starts at `SidStart`.
         unsafe {
             if GetAce(dacl, i, &mut ace).is_err() {
-                return false;
+                return Some(Fault::Unreadable);
             }
             let header = &*(ace as *const ACE_HEADER);
             if DENIED.contains(&header.AceType)
                 || (!inherited_only && header.AceFlags & INHERIT_ONLY != 0)
             {
-                return true;
+                return None;
             }
             if header.AceType != ACCESS_ALLOWED {
-                return false;
+                return Some(Fault::UnusualEntry);
             }
             let allowed = ace as *const ACCESS_ALLOWED_ACE;
             if (*allowed).Mask & rights == 0 {
-                return true;
+                return None;
             }
             let sid = PSID((&raw const (*allowed).SidStart).cast_mut().cast());
-            trusted(sid)
+            let ok = trusted(sid)
                 || IsWellKnownSid(sid, WinCreatorOwnerSid).as_bool()
-                || IsWellKnownSid(sid, WinCreatorOwnerRightsSid).as_bool()
+                || IsWellKnownSid(sid, WinCreatorOwnerRightsSid).as_bool();
+            (!ok).then_some(Fault::Allowed(sid))
         }
     })
 }
@@ -352,11 +368,6 @@ pub fn only_admins_move(path: &Path) -> Result<bool> {
         return Ok(false);
     }
     let trusted = |sid: PSID| trusted_owner(sid) || is_trusted_installer(sid);
-    const TAKE_OR_MOVE: u32 = 0x0040 // FILE_DELETE_CHILD
-        | 0x0001_0000 // DELETE
-        | 0x0004_0000 // WRITE_DAC
-        | 0x0008_0000 // WRITE_OWNER
-        | 0x1000_0000; // GENERIC_ALL
     for above in path.ancestors().skip(1) {
         let handle = open(&above.as_os_str().encode_wide_nul(), READ_CONTROL)?;
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
@@ -371,14 +382,37 @@ pub fn only_admins_move(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Rights that take, move or remove a folder or what is in it, or change who
+/// may: what no folder above a trusted program may grant anyone else.
+const TAKE_OR_MOVE: u32 = 0x0040 // FILE_DELETE_CHILD
+    | 0x0001_0000 // DELETE
+    | 0x0004_0000 // WRITE_DAC
+    | 0x0008_0000 // WRITE_OWNER
+    | 0x1000_0000; // GENERIC_ALL
+
 /// Whether what is open at `handle` has an owner `trusted` accepts and lets
-/// nobody else have any of `rights` (see [`only_trusted_may`]).
+/// nobody else have any of `rights` (see [`first_fault`]).
 fn guarded(
     handle: &OwnedHandle,
     rights: u32,
     inherited_only: bool,
     trusted: &impl Fn(PSID) -> bool,
 ) -> Result<bool> {
+    inspect(handle, rights, inherited_only, trusted, |fault| {
+        fault.is_none()
+    })
+}
+
+/// Reads the owner and DACL at `handle` and hands `judge` the first
+/// [`Fault`] by the rules of [`guarded`], or `None`. Its SIDs are valid only
+/// inside `judge`.
+fn inspect<R>(
+    handle: &OwnedHandle,
+    rights: u32,
+    inherited_only: bool,
+    trusted: &impl Fn(PSID) -> bool,
+    judge: impl FnOnce(Option<Fault>) -> R,
+) -> Result<R> {
     let mut owner = PSID::default();
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -396,9 +430,159 @@ fn guarded(
             Some(&mut sd),
         )
         .ok()?;
-        let ok = trusted(owner) && only_trusted_may(dacl, rights, inherited_only, trusted);
+        let fault = if trusted(owner) {
+            first_fault(dacl, rights, inherited_only, trusted)
+        } else {
+            Some(Fault::Owner(owner))
+        };
+        let out = judge(fault);
         LocalFree(Some(HLOCAL(sd.0)));
-        Ok(ok)
+        Ok(out)
+    }
+}
+
+/// Why [`only_admins_control`] refuses `path`, for a person to act on: the
+/// first file or folder at fault and what is wrong with it, such as
+/// `C:\: owned by PC\ana (S-1-5-21-…)`. It only explains and decides
+/// nothing; call it after a refusal. Should no cause be found (something
+/// changed in between), it says so.
+pub fn control_refusal(path: &Path) -> String {
+    let at = |p: &Path, why: &str| format!("{}: {why}", p.display());
+    let file = match open(&path.as_os_str().encode_wide_nul(), READ_CONTROL) {
+        Ok(h) => h,
+        Err(e) => return at(path, &format!("cannot be read ({e})")),
+    };
+    match attributes(&file) {
+        Err(e) => return at(path, &format!("cannot be read ({e})")),
+        Ok(a) if a & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_DIRECTORY.0) != 0 => {
+            return at(path, "is a link or a folder, not a program file");
+        }
+        Ok(_) => {}
+    }
+    if let Some(why) = explain(&file, WRITE_RIGHTS, true) {
+        return at(path, &why);
+    }
+    let Some(folder) = path.parent() else {
+        return at(path, "has no folder");
+    };
+    if let Some(why) = move_refusal(folder) {
+        return why;
+    }
+    let handle = match open(&folder.as_os_str().encode_wide_nul(), READ_CONTROL) {
+        Ok(h) => h,
+        Err(e) => return at(folder, &format!("cannot be read ({e})")),
+    };
+    match attributes(&handle) {
+        Err(e) => return at(folder, &format!("cannot be read ({e})")),
+        Ok(a) if a & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 => return at(folder, "is a link"),
+        Ok(_) => {}
+    }
+    if let Some(why) = explain(&handle, WRITE_RIGHTS, true) {
+        return at(folder, &why);
+    }
+    at(
+        path,
+        "no cause found; its permissions may have changed meanwhile",
+    )
+}
+
+/// Why [`only_admins_move`] refuses `path`, as [`control_refusal`] words
+/// it; `None` when it would not.
+fn move_refusal(path: &Path) -> Option<String> {
+    use std::path::Component;
+    let at = |p: &Path, why: &str| format!("{}: {why}", p.display());
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return Some(at(path, "is not a plain full path"));
+    }
+    for above in path.ancestors().skip(1) {
+        let handle = match open(&above.as_os_str().encode_wide_nul(), READ_CONTROL) {
+            Ok(h) => h,
+            Err(e) => return Some(at(above, &format!("cannot be read ({e})"))),
+        };
+        match attributes(&handle) {
+            Err(e) => return Some(at(above, &format!("cannot be read ({e})"))),
+            Ok(a) if a & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 => {
+                return Some(at(above, "is a link"));
+            }
+            Ok(_) => {}
+        }
+        if let Some(why) = explain(&handle, TAKE_OR_MOVE, false) {
+            return Some(at(above, &why));
+        }
+    }
+    None
+}
+
+fn attributes(handle: &OwnedHandle) -> Result<u32> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `handle` is valid; `info` is writable.
+    unsafe { GetFileInformationByHandle(handle.raw(), &mut info)? };
+    Ok(info.dwFileAttributes)
+}
+
+/// The [`Fault`] at `handle` in words, by the rules [`only_admins_control`]
+/// applies; `None` when there is none.
+fn explain(handle: &OwnedHandle, rights: u32, inherited_only: bool) -> Option<String> {
+    let trusted = |sid: PSID| trusted_owner(sid) || is_trusted_installer(sid);
+    let judged = inspect(handle, rights, inherited_only, &trusted, |fault| {
+        fault.map(|fault| match fault {
+            Fault::Owner(sid) => format!("owned by {}", account(sid)),
+            Fault::NoDacl => "has no access list, so anyone may change it".to_owned(),
+            Fault::Unreadable => "has an access list that cannot be read".to_owned(),
+            Fault::UnusualEntry => "has an access entry of an unusual kind".to_owned(),
+            Fault::Allowed(sid) => format!("{} may change or replace it", account(sid)),
+        })
+    });
+    judged.unwrap_or_else(|e| Some(format!("its permissions cannot be read ({e})")))
+}
+
+/// `DOMAIN\name (S-1-…)` for a valid `sid`, or the SID alone when it names
+/// no known account.
+fn account(sid: PSID) -> String {
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{LookupAccountSidW, SID_NAME_USE};
+    use windows::core::PWSTR;
+    let mut text = PWSTR::null();
+    // SAFETY: `sid` is valid; `text` is freed right after it is copied.
+    let id = unsafe {
+        if ConvertSidToStringSidW(sid, &mut text).is_err() {
+            String::from("unknown SID")
+        } else {
+            let id = text.to_string().unwrap_or_default();
+            LocalFree(Some(HLOCAL(text.0.cast())));
+            id
+        }
+    };
+    let mut name = [0u16; 256];
+    let mut domain = [0u16; 256];
+    let (mut name_len, mut domain_len) = (name.len() as u32, domain.len() as u32);
+    let mut kind = SID_NAME_USE::default();
+    // SAFETY: both buffers are writable for the lengths passed; `sid` is valid.
+    let found = unsafe {
+        LookupAccountSidW(
+            None,
+            sid,
+            Some(PWSTR(name.as_mut_ptr())),
+            &mut name_len,
+            Some(PWSTR(domain.as_mut_ptr())),
+            &mut domain_len,
+            &mut kind,
+        )
+    };
+    if found.is_err() {
+        return id;
+    }
+    let name = String::from_utf16_lossy(&name[..name_len as usize]);
+    match domain_len {
+        0 => format!("{name} ({id})"),
+        n => format!(
+            "{}\\{name} ({id})",
+            String::from_utf16_lossy(&domain[..n as usize])
+        ),
     }
 }
 
@@ -664,6 +848,32 @@ mod tests {
         let exe = dir.join("wtm-service.exe");
         std::fs::write(&exe, b"MZ").unwrap();
         assert!(!only_admins_control(&exe).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_refusal_names_what_is_at_fault() {
+        let windows = std::env::var("SystemRoot").unwrap();
+        let notepad = Path::new(&windows).join(r"System32\notepad.exe");
+        assert!(
+            control_refusal(&notepad).contains("no cause found"),
+            "{}",
+            control_refusal(&notepad)
+        );
+        // The user's own temp folder: the user may change the program, and
+        // the explanation says who.
+        let dir = scratch("refusal");
+        let exe = dir.join("wtm-service.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        assert!(!only_admins_control(&exe).unwrap());
+        let why = control_refusal(&exe);
+        assert!(why.contains("(S-1-"), "{why}");
+        assert!(
+            why.contains("owned by") || why.contains("may change or replace it"),
+            "{why}"
+        );
+        assert!(move_refusal(Path::new(r"Windows\System32")).is_some());
+        assert!(move_refusal(&Path::new(&windows).join("System32")).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -408,6 +408,18 @@ pub fn message(english: &str) -> std::borrow::Cow<'_, str> {
     });
     text
 }
+
+/// A message whose first line is a known English text and whose further
+/// lines are details, such as the folder and account a permission check
+/// refused: the first line is translated as [`message`] does, the details
+/// stay as they are.
+pub fn message_with_detail(english: &str) -> String {
+    match english.split_once('\n') {
+        Some((head, detail)) => format!("{}\n{detail}", message(head)),
+        None => message(english).into_owned(),
+    }
+}
+
 /// A number with one decimal point and digits on both sides: "12.5",
 /// "-0.25"; not "1.2.3", "a.txt" or "5".
 fn is_plain_decimal(value: &str) -> bool {
@@ -1076,6 +1088,19 @@ mod tests {
             message("Sensors: readings resumed"),
             "Sensörler: okuma yeniden başladı"
         );
+    }
+    #[test]
+    fn a_refusal_detail_stays_under_its_translated_message() {
+        let _scope = scope(Language::Turkish);
+        let head =
+            "Task Manager replacement requires an administrator-protected RustWTM installation";
+        assert_ne!(tr(head), head, "the first line has a translation");
+        let detail = r"C:\: owned by PC\ana (S-1-5-21-1-2-3-1001)";
+        assert_eq!(
+            message_with_detail(&format!("{head}\n{detail}")),
+            format!("{}\n{detail}", tr(head))
+        );
+        assert_eq!(message_with_detail(head), tr(head));
     }
     #[test]
     fn percentages_follow_the_language() {

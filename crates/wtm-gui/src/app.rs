@@ -2980,7 +2980,7 @@ fn window_settings(ui: &mut Ui, state: &mut UiState, data: &Data) -> Option<UiCo
                 BAD,
                 crate::i18n::format(
                     "Startup settings could not be saved: {0}",
-                    &[crate::i18n::tr(error).to_owned()],
+                    &[crate::i18n::message_with_detail(error)],
                 ),
             );
         }
@@ -3033,7 +3033,7 @@ fn window_settings(ui: &mut Ui, state: &mut UiState, data: &Data) -> Option<UiCo
                 ui.weak(crate::i18n::tr("Saving Task Manager settings…"));
             }
             if let Some(error) = &data.task_manager_error {
-                crate::theme::colored(ui, BAD, crate::i18n::message(error));
+                crate::theme::colored(ui, BAD, crate::i18n::message_with_detail(error));
             }
             ui.horizontal_wrapped(|ui| {
                 let failed = matches!(data.task_manager, Some(Err(_)));

@@ -83,7 +83,10 @@ fn protected_gui() -> Result<PathBuf, String> {
 
 fn check_program(exe: &Path) -> Result<(), String> {
     if !wtm_sys::security::only_admins_control(exe).map_err(|e| e.to_string())? {
-        return Err("Automatic administrator startup requires RustWTM in an administrator-protected installation folder".into());
+        return Err(format!(
+            "Automatic administrator startup requires RustWTM in an administrator-protected installation folder\n{}",
+            wtm_sys::security::control_refusal(exe)
+        ));
     }
     Ok(())
 }
@@ -93,7 +96,10 @@ fn run(script: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .join("WindowsPowerShell/v1.0/powershell.exe");
     if !wtm_sys::security::only_admins_control(&exe).map_err(|e| e.to_string())? {
-        return Err("Untrusted Windows PowerShell path".into());
+        return Err(format!(
+            "Untrusted Windows PowerShell path\n{}",
+            wtm_sys::security::control_refusal(&exe)
+        ));
     }
     let mut child = Command::new(exe)
         .args([
@@ -323,11 +329,16 @@ mod tests {
     fn writable_development_copy_cannot_be_used_for_privileged_tasks() {
         let exe = std::env::current_exe().unwrap();
         assert!(!wtm_sys::security::only_admins_control(&exe).unwrap());
-        assert!(
-            check_program(&exe)
-                .unwrap_err()
-                .contains("administrator-protected")
+        // The first line is the translated text exactly; the second names
+        // what is at fault.
+        let error = check_program(&exe).unwrap_err();
+        let (head, detail) = error.split_once('\n').unwrap();
+        assert_eq!(
+            head,
+            "Automatic administrator startup requires RustWTM in an administrator-protected installation folder"
         );
+        assert!(detail.contains(": ") && !detail.contains('\n'), "{detail}");
+        assert!(!detail.contains("no cause found"), "{detail}");
         let control = wtm_sys::shell::system_directory()
             .unwrap()
             .join("WindowsPowerShell/v1.0/powershell.exe");

@@ -163,11 +163,16 @@ pub fn configure(enabled: bool) -> Result<State, String> {
 }
 
 fn protected_installation(exe: &Path) -> Result<(), String> {
-    if !exe.is_file() || !wtm_sys::security::only_admins_control(exe).map_err(|e| e.to_string())? {
-        return Err(
-            "Task Manager replacement requires an administrator-protected RustWTM installation"
-                .into(),
-        );
+    const REFUSED: &str =
+        "Task Manager replacement requires an administrator-protected RustWTM installation";
+    if !exe.is_file() {
+        return Err(format!("{REFUSED}\n{}: not found", exe.display()));
+    }
+    if !wtm_sys::security::only_admins_control(exe).map_err(|e| e.to_string())? {
+        return Err(format!(
+            "{REFUSED}\n{}",
+            wtm_sys::security::control_refusal(exe)
+        ));
     }
     Ok(())
 }

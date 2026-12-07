@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Permission refusals say what is at fault**: When administrator startup,
+  the Task Manager replacement or the Windows PowerShell check refuses a
+  program because someone other than SYSTEM, Administrators or
+  TrustedInstaller could change it, the message now adds a line naming the
+  first file or folder at fault and why, such as its owner or the account
+  allowed to change it. The check itself is unchanged.
+
 ## [0.41.4] - 2026-12-05
 
 [Release scope and validation](docs/0.41.4-review.md)
