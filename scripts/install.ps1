@@ -45,6 +45,15 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+$trustedModuleRoots = @(
+    [IO.Path]::Combine([Environment]::GetFolderPath('System'), 'WindowsPowerShell', 'v1.0', 'Modules'),
+    [IO.Path]::Combine([Environment]::GetFolderPath('ProgramFiles'), 'WindowsPowerShell', 'Modules')
+)
+$pfRoot = [Environment]::GetFolderPath('ProgramFiles').TrimEnd('\') + '\'
+if ($PSHOME -and [IO.Path]::GetFullPath($PSHOME).StartsWith($pfRoot, [StringComparison]::OrdinalIgnoreCase)) {
+    $trustedModuleRoots = @([IO.Path]::Combine($PSHOME, 'Modules')) + $trustedModuleRoots
+}
+$env:PSModulePath = $trustedModuleRoots -join ';'
 
 # Stable repository identity: follows the existing project through transfers.
 $RepositoryId = 1488048834
@@ -63,6 +72,20 @@ function Set-Sddl([string]$Path, [string]$Sddl) {
     $acl = New-Object Security.AccessControl.DirectorySecurity
     $acl.SetSecurityDescriptorSddlForm($Sddl)
     Set-Acl -LiteralPath $Path -AclObject $acl
+}
+
+function Remove-TreeNoFollow([string]$Path) {
+    if ($Path -match '["%&|^<>;]' -or ($Path.ToCharArray() | Where-Object { [char]::IsControl($_) })) {
+        throw "Unsafe directory path for removal: $Path"
+    }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = [IO.Path]::Combine([Environment]::GetFolderPath('System'), 'cmd.exe')
+    $psi.Arguments = "/d /v:off /c rd /s /q `"$Path`""
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $proc.WaitForExit()
+    $proc.ExitCode
 }
 
 # Makes $Dir a folder only SYSTEM and administrators can change, as the
@@ -98,10 +121,14 @@ function Resolve-InstallDirectory([string]$Dir, [switch]$Portable) {
     if ($Dir -match '%' -or ($Dir.ToCharArray() | Where-Object { [char]::IsControl($_) })) {
         throw 'InstallDir cannot contain % or control characters.'
     }
+    if (($Dir -replace '^[A-Za-z]:', '') -match '[<>:"|?*&^;%]') {
+        throw 'InstallDir contains unsupported characters or command metacharacters.'
+    }
     $full = [IO.Path]::GetFullPath($Dir)
     $trimmed = $full.TrimEnd('\', '/')
-    if ($trimmed -match '%' -or ($trimmed.ToCharArray() | Where-Object { [char]::IsControl($_) })) {
-        throw 'InstallDir cannot contain % or control characters.'
+    $rest = $trimmed -replace '^[A-Za-z]:', ''
+    if ($rest -match '[<>:"|?*&^;%]' -or ($trimmed.ToCharArray() | Where-Object { [char]::IsControl($_) })) {
+        throw 'InstallDir contains unsupported characters or command metacharacters.'
     }
     if ($trimmed -ieq [IO.Path]::GetPathRoot($full).TrimEnd('\', '/')) {
         throw 'Choose a RustWTM directory inside the drive or share.'
@@ -146,7 +173,7 @@ function Close-TargetGui([string]$Dir, [switch]$Portable) {
 }
 
 function Get-ReleaseFiles([string]$Tag, [string]$Destination) {
-    if ($Tag -cne 'latest' -and $Tag -notmatch '^v?\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+    if ($Tag -cne 'latest' -and $Tag -notmatch '^v?\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?\z') {
         throw "Invalid release version tag: $Tag"
     }
     $api = if ($Tag -eq 'latest') {
@@ -160,7 +187,7 @@ function Get-ReleaseFiles([string]$Tag, [string]$Destination) {
     if (-not $zip -or -not $sum) {
         throw "Release $($release.tag_name) has no $Asset (or its .sha256)."
     }
-    $trustedAssetUrl = '^https://(github\.com|objects\.githubusercontent\.com|release-assets\.githubusercontent\.com)(:443)?/[^\s]*$'
+    $trustedAssetUrl = '^https://(github\.com|objects\.githubusercontent\.com|release-assets\.githubusercontent\.com)(:443)?/[^\s]*\z'
     if ($zip.browser_download_url -notmatch $trustedAssetUrl -or $sum.browser_download_url -notmatch $trustedAssetUrl) {
         throw 'Untrusted release asset download URL.'
     }
@@ -250,7 +277,7 @@ try {
     foreach ($b in $Binaries) {
         if (-not (Test-Path (Join-Path $source $b))) { throw "$b is missing from $source." }
     }
-    $straySourceDlls = @(Get-ChildItem -LiteralPath $source -Filter '*.dll' -File -ErrorAction SilentlyContinue)
+    $straySourceDlls = @(Get-ChildItem -LiteralPath $source -Filter '*.dll' -File -Force -ErrorAction SilentlyContinue)
     if ($straySourceDlls.Count -gt 0) {
         throw "Unexpected DLL beside executables in ${source}: $($straySourceDlls.Name -join ', ')"
     }
@@ -264,6 +291,10 @@ try {
     Write-Step "Installing to $InstallDir"
     if ($DownloadOnly) {
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+        $preExistingDlls = @(Get-ChildItem -LiteralPath $InstallDir -Filter '*.dll' -File -Force -ErrorAction SilentlyContinue)
+        if ($preExistingDlls.Count -gt 0) {
+            throw "Unexpected DLL in portable install directory ${InstallDir}: $($preExistingDlls.Name -join ', ')"
+        }
     } else {
         Protect-InstallDir $InstallDir $source
     }
@@ -278,13 +309,9 @@ try {
             # Replaced whole, so nothing of an older version stays behind.
             $to = Join-Path $InstallDir $dir
             if (Test-Path -LiteralPath $to) {
-                & {
-                    $PSNativeCommandUseErrorActionPreference = $false
-                    $cmdExe = Join-Path ([Environment]::GetFolderPath('System')) 'cmd.exe'
-                    & $cmdExe /d /c rd /s /q "$to"
-                    if ($LASTEXITCODE -ne 0) {
-                        throw "Could not remove the previous directory at $to (exit code $LASTEXITCODE). Close any programs using it and retry."
-                    }
+                $rc = Remove-TreeNoFollow $to
+                if ($rc -ne 0) {
+                    throw "Could not remove the previous directory at $to (exit code $rc). Close any programs using it and retry."
                 }
             }
             Copy-Item -LiteralPath $from -Destination $InstallDir -Recurse -Force
@@ -292,7 +319,7 @@ try {
     }
 
     if ($DownloadOnly) {
-        $strayInstallDlls = @(Get-ChildItem -LiteralPath $InstallDir -Filter '*.dll' -File -ErrorAction SilentlyContinue)
+        $strayInstallDlls = @(Get-ChildItem -LiteralPath $InstallDir -Filter '*.dll' -File -Force -ErrorAction SilentlyContinue)
         if ($strayInstallDlls.Count -gt 0) {
             throw "Unexpected DLL in portable install directory ${InstallDir}: $($strayInstallDlls.Name -join ', ')"
         }
@@ -327,7 +354,6 @@ try {
 } finally {
     # rd never follows a link inside; Remove-Item in Windows PowerShell may.
     if (Test-Path -LiteralPath $work) {
-        $cmdExe = Join-Path ([Environment]::GetFolderPath('System')) 'cmd.exe'
-        & $cmdExe /d /c rd /s /q "$work"
+        $null = Remove-TreeNoFollow $work
     }
 }

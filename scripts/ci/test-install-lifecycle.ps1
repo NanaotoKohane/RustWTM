@@ -31,13 +31,13 @@ function Invoke-InstallTreeFixture([scriptblock]$Action, [string[]]$Sources, [st
         if ($LiteralPath -in @($Sources | ForEach-Object { Join-Path $source $_ })) { return $true }
         $LiteralPath -in @($Existing | ForEach-Object { Join-Path $InstallDir $_ })
     }
-    function cmd.exe {
-        if ($args.Count -ne 5 -or ($args[0..3] -join ' ') -cne '/c rd /s /q' -or
-            $args[4] -notin @($Existing | ForEach-Object { Join-Path $InstallDir $_ })) {
+    function Remove-TreeNoFollow {
+        param($Path)
+        if ($Path -notin @($Existing | ForEach-Object { Join-Path $InstallDir $_ })) {
             throw 'Unexpected directory deletion request'
         }
-        $trace.Add("delete:$(Split-Path $args[4] -Leaf)")
-        $global:LASTEXITCODE = $DeleteExit
+        $trace.Add("delete:$(Split-Path $Path -Leaf)")
+        $DeleteExit
     }
     function Copy-Item {
         param($LiteralPath, $Destination, [switch]$Recurse, [switch]$Force)
@@ -93,6 +93,17 @@ if ((Resolve-InstallDirectory -Portable) -ine $portableDir) { throw 'Portable in
 if ((Resolve-InstallDirectory "$dir\" -Portable) -ine $dir) { throw 'Explicit install directory was ignored' }
 Assert-Rejected { Resolve-InstallDirectory ([IO.Path]::GetPathRoot($dir)) } 'Choose a RustWTM directory*'
 Assert-Rejected { Resolve-InstallDirectory '\\server\share\' -Portable } 'Choose a RustWTM directory*'
+Assert-Rejected { Resolve-InstallDirectory 'C:\Rust%TEMP%' -Portable } '*cannot contain % or control characters.*'
+Assert-Rejected { Resolve-InstallDirectory 'C:\Rust&calc' -Portable } '*unsupported characters*'
+Assert-Rejected { Resolve-InstallDirectory 'C:\Rust;calc' -Portable } '*unsupported characters*'
+Assert-Rejected { Resolve-InstallDirectory 'C:\Rust|calc' -Portable } '*unsupported characters*'
+Assert-Rejected { Resolve-InstallDirectory "C:\Rust`ncalc" -Portable } '*cannot contain % or control characters.*'
+if ((Resolve-InstallDirectory 'C:\Program Files (x86)\RustWTM' -Portable) -ine 'C:\Program Files (x86)\RustWTM') {
+    throw 'Valid Program Files (x86) directory was rejected'
+}
+if ((Resolve-InstallDirectory 'C:\Tools\RustWTM [preview]' -Portable) -ine 'C:\Tools\RustWTM [preview]') {
+    throw 'Valid bracketed preview directory was rejected'
+}
 
 $exe = Join-Path $dir 'wtm-service.exe'
 if (Get-InstallService $exe) { throw 'An absent service was selected' }

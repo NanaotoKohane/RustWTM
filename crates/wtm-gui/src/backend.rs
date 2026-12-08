@@ -787,8 +787,13 @@ impl Backend {
         let data = Arc::new(Mutex::new(Data {
             task_manager: Some(wtm_core::task_manager::status()),
             elevated: wtm_core::launch::is_elevated(),
-            installable: std::env::current_exe()
-                .is_ok_and(|exe| wtm_core::update::installed_by_msi(&exe)),
+            installable: std::env::current_exe().is_ok_and(|exe| {
+                wtm_core::update::installed_by_msi(&exe)
+                    && matches!(
+                        wtm_core::update::publisher(&exe),
+                        wtm_core::update::Publisher::Signed { .. }
+                    )
+            }),
             ..Data::default()
         }));
         let (tx, rx) = mpsc::channel();
@@ -3290,7 +3295,9 @@ pub fn reveal(path: &std::path::Path) -> io::Result<()> {
 }
 
 fn build_explorer_select_arg(path: &str) -> io::Result<String> {
-    if path.chars().any(|c| matches!(c, '"' | '\0' | '\r' | '\n')) {
+    if path.chars().any(|c| matches!(c, '"' | '\0' | '\r' | '\n'))
+        || !wtm_sys::security::is_plain_local_disk_path(std::path::Path::new(path))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Invalid path characters for explorer selection",
@@ -3304,6 +3311,10 @@ fn open_location(path: &str) -> io::Result<()> {
     let raw = build_explorer_select_arg(path)?;
     let exe = wtm_core::windows_executable("explorer.exe")
         .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+    if wtm_core::launch::is_elevated() {
+        return wtm_sys::shell::launch_as_desktop_user(&exe.to_string_lossy(), &raw)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()));
+    }
     // Explorer parses its own command line and needs the path quoted.
     std::process::Command::new(exe)
         .raw_arg(raw)
@@ -3401,6 +3412,8 @@ mod tests {
         );
         for bad in [
             "C:\\evil\" /root,C:\\bad.exe",
+            r"\\attacker\share\evil.exe",
+            "C:\\evil\\..\\bad.exe",
             "C:\\evil\0.exe",
             "C:\\evil\r.exe",
             "C:\\evil\n.exe",

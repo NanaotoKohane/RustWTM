@@ -62,20 +62,6 @@ impl DiskTrace {
     }
 }
 
-#[cfg(test)]
-fn keep_session(
-    files: &mut Vec<wtm_core::FileIo>,
-    procs: &[wtm_core::ProcessInfo],
-    session: Option<u32>,
-) {
-    let ours: std::collections::HashSet<u32> = procs
-        .iter()
-        .filter(|p| Some(p.session_id) == session)
-        .map(|p| p.pid)
-        .collect();
-    files.retain(|f| ours.contains(&f.pid));
-}
-
 /// Prefix of the per-file disk trace session.
 pub const DISK_TRACE: &str = "RustWTM-Disk";
 
@@ -425,6 +411,8 @@ fn serve(mut conn: PipeConnection, shared: &Shared, engine: &Sender<EngineMsg>) 
                     session: conn.client_session_id(),
                     client_sid: || conn.client_user_sid(),
                     target_sid: wtm_sys::security::process_user_sid,
+                    client_integrity: || conn.client_integrity(),
+                    target_integrity: wtm_sys::security::process_integrity,
                 },
             ),
             Request::SetConfig { .. } if !admin => {
@@ -559,23 +547,27 @@ fn forward_control(
     }
 }
 
-struct ForegroundAuth<F, G> {
+struct ForegroundAuth<F, G, CI, TI> {
     admin: bool,
     session: wtm_sys::Result<u32>,
     client_sid: F,
     target_sid: G,
+    client_integrity: CI,
+    target_integrity: TI,
 }
 
-fn foreground<F, G>(
+fn foreground<F, G, CI, TI>(
     shared: &Shared,
     engine: &Sender<EngineMsg>,
     pid: u32,
     fullscreen: bool,
-    caller: ForegroundAuth<F, G>,
+    caller: ForegroundAuth<F, G, CI, TI>,
 ) -> Response
 where
     F: FnOnce() -> wtm_sys::Result<String>,
     G: FnOnce(u32) -> wtm_sys::Result<String>,
+    CI: FnOnce() -> wtm_sys::Result<wtm_sys::control::Integrity>,
+    TI: FnOnce(u32) -> wtm_sys::Result<wtm_sys::control::Integrity>,
 {
     let session = read_lock(&shared.snapshot).and_then(|s| {
         s.processes
@@ -595,8 +587,14 @@ where
             (Ok(client), Ok(target)) if client == target => {}
             _ => return Response::Error("not a process of your account".into()),
         }
+        match ((caller.client_integrity)(), (caller.target_integrity)(pid)) {
+            (Ok(client), Ok(target)) if target <= client => {}
+            _ => return Response::Error("target process has higher integrity level".into()),
+        }
     }
-    let _ = engine.send(EngineMsg::Foreground(pid, fullscreen));
+    if engine.send(EngineMsg::Foreground(pid, fullscreen)).is_err() {
+        return Response::Error("service is stopping".into());
+    }
     Response::Done
 }
 
@@ -1152,6 +1150,7 @@ mod tests {
         *shared.snapshot.write().unwrap() = Some(Arc::new(snap));
         let (tx, rx) = mpsc::channel();
         let sid_ok = || Ok("S-1-5-21-1-1001".to_owned());
+        let int_ok = || Ok(wtm_sys::control::Integrity::Medium);
         assert!(matches!(
             foreground(
                 &shared,
@@ -1163,11 +1162,48 @@ mod tests {
                     session: Ok(me.session_id),
                     client_sid: sid_ok,
                     target_sid: |_| sid_ok(),
+                    client_integrity: int_ok,
+                    target_integrity: |_| int_ok(),
                 },
             ),
             Response::Done
         ));
         assert!(matches!(rx.try_recv(), Ok(EngineMsg::Foreground(pid, true)) if pid == me.pid));
+        assert!(matches!(
+            foreground(
+                &shared,
+                &tx,
+                me.pid,
+                false,
+                ForegroundAuth {
+                    admin: false,
+                    session: Ok(me.session_id),
+                    client_sid: sid_ok,
+                    target_sid: |_| sid_ok(),
+                    client_integrity: int_ok,
+                    target_integrity: |_| Ok(wtm_sys::control::Integrity::Low),
+                },
+            ),
+            Response::Done
+        ));
+        assert!(matches!(rx.try_recv(), Ok(EngineMsg::Foreground(pid, false)) if pid == me.pid));
+        assert_eq!(
+            error(foreground(
+                &shared,
+                &tx,
+                me.pid,
+                false,
+                ForegroundAuth {
+                    admin: false,
+                    session: Ok(me.session_id),
+                    client_sid: sid_ok,
+                    target_sid: |_| sid_ok(),
+                    client_integrity: int_ok,
+                    target_integrity: |_| Ok(wtm_sys::control::Integrity::High),
+                },
+            )),
+            "target process has higher integrity level"
+        );
         assert_eq!(
             error(foreground(
                 &shared,
@@ -1179,6 +1215,8 @@ mod tests {
                     session: Ok(me.session_id),
                     client_sid: sid_ok,
                     target_sid: |_| Ok("S-1-5-21-1-1002".to_owned()),
+                    client_integrity: int_ok,
+                    target_integrity: |_| int_ok(),
                 },
             )),
             "not a process of your account"
@@ -1193,6 +1231,8 @@ mod tests {
                 session: Ok(me.session_id + 1),
                 client_sid: sid_ok,
                 target_sid: |_| sid_ok(),
+                client_integrity: int_ok,
+                target_integrity: |_| int_ok(),
             },
         ));
         assert_eq!(other, "not a process of your session");
@@ -1210,6 +1250,14 @@ mod tests {
                         status: 1,
                     }),
                     target_sid: |_| Err(wtm_sys::Error::Nt {
+                        call: "y",
+                        status: 1,
+                    }),
+                    client_integrity: || Err(wtm_sys::Error::Nt {
+                        call: "x",
+                        status: 1,
+                    }),
+                    target_integrity: |_| Err(wtm_sys::Error::Nt {
                         call: "y",
                         status: 1,
                     }),
@@ -1233,6 +1281,8 @@ mod tests {
                     session: Err(failed),
                     client_sid: sid_ok,
                     target_sid: |_| sid_ok(),
+                    client_integrity: int_ok,
+                    target_integrity: |_| int_ok(),
                 },
             ))
             .contains("session")
@@ -1248,11 +1298,31 @@ mod tests {
                     session: Ok(0),
                     client_sid: sid_ok,
                     target_sid: |_| sid_ok(),
+                    client_integrity: int_ok,
+                    target_integrity: |_| int_ok(),
                 },
             ))
             .contains("not found")
         );
         assert!(rx.try_recv().is_err(), "rejected reports are not forwarded");
+        drop(rx);
+        assert!(
+            error(foreground(
+                &shared,
+                &tx,
+                me.pid,
+                false,
+                ForegroundAuth {
+                    admin: false,
+                    session: Ok(me.session_id),
+                    client_sid: sid_ok,
+                    target_sid: |_| sid_ok(),
+                    client_integrity: int_ok,
+                    target_integrity: |_| int_ok(),
+                },
+            ))
+            .contains("service is stopping")
+        );
     }
 
     fn frame(msg: &impl Serialize) -> Vec<u8> {
@@ -1310,35 +1380,5 @@ mod tests {
             "snapshot reply ({} processes): copied {copied:?}, in place {borrowed:?}",
             snap.processes.len()
         );
-    }
-
-    #[test]
-    fn disk_activity_of_other_sessions_is_hidden() {
-        let snap = wtm_core::Sampler::new().sample().unwrap();
-        let me = snap
-            .processes
-            .iter()
-            .find(|p| p.pid == std::process::id())
-            .unwrap()
-            .clone();
-        let row = |pid| wtm_core::FileIo {
-            pid,
-            path: Some(format!(r"C:\{pid}.txt")),
-            read: 1,
-            write: 0,
-        };
-        let stranger = snap
-            .processes
-            .iter()
-            .find(|p| p.session_id != me.session_id)
-            .map_or(0xFFFF_FFF0, |p| p.pid);
-        let all = vec![row(me.pid), row(stranger)];
-
-        let mut files = all.clone();
-        keep_session(&mut files, &snap.processes, Some(me.session_id));
-        assert_eq!(files, [row(me.pid)]);
-        let mut files = all;
-        keep_session(&mut files, &snap.processes, None);
-        assert!(files.is_empty(), "an unknown session sees nothing");
     }
 }

@@ -96,35 +96,7 @@ impl Redactor {
     }
 
     pub fn redact(&self, text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut next = NextSecret::None;
-        let mut rest = text;
-        while !rest.is_empty() {
-            let space = rest.len() - rest.trim_start().len();
-            out.push_str(&rest[..space]);
-            rest = &rest[space..];
-            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            let token = &rest[..end];
-            rest = &rest[end..];
-            if token.is_empty() {
-                continue;
-            }
-            if matches!(next, NextSecret::Token) && !token.starts_with('-') {
-                next = NextSecret::None;
-                write_secret_token(&mut out, token, &mut rest);
-                continue;
-            }
-            let (masked, flag) = token_redacted(token);
-            next = flag;
-            out.push_str(&masked);
-            if let NextSecret::Quoted(q) = next {
-                if consume_quoted_span(&mut rest, q) {
-                    out.push(q);
-                }
-                next = NextSecret::None;
-            }
-        }
-        self.hide_user(&out)
+        self.hide_user(&redact_secrets(text))
     }
 
     fn hide_user(&self, text: &str) -> String {
@@ -136,18 +108,79 @@ impl Redactor {
     }
 }
 
+/// Masks secrets, tokens, URL credentials, and flag values without altering Windows paths or usernames.
+pub fn redact_secrets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut next = NextSecret::None;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let space = rest.len() - rest.trim_start().len();
+        out.push_str(&rest[..space]);
+        rest = &rest[space..];
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token = &rest[..end];
+        rest = &rest[end..];
+        if token.is_empty() {
+            continue;
+        }
+        if matches!(next, NextSecret::Token) && !token.starts_with('-') {
+            next = NextSecret::None;
+            write_secret_token(&mut out, token, &mut rest);
+            continue;
+        }
+        let (masked, flag) = token_redacted(token);
+        next = flag;
+        out.push_str(&masked);
+        if let NextSecret::Quoted(q) = next {
+            if consume_quoted_span(&mut rest, q) {
+                out.push(q);
+            }
+            next = NextSecret::None;
+        }
+    }
+    out
+}
+
 /// `redact` with the current account hidden.
 pub fn redact(text: &str) -> String {
     Redactor::for_current_user().redact(text)
 }
 
-fn consume_quoted_span(rest: &mut &str, quote: char) -> bool {
-    let line_end = rest.find(['\n', '\r']).unwrap_or(rest.len());
-    let Some(close_rel) = rest[..line_end].find(quote) else {
+fn find_unescaped_quote(text: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (idx, ch) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn ends_with_unescaped_quote(text: &str, quote: char) -> bool {
+    let Some(prefix) = text.strip_suffix(quote) else {
         return false;
     };
-    *rest = &rest[close_rel + quote.len_utf8()..];
-    true
+    let trailing_slashes = prefix.bytes().rev().take_while(|&b| b == b'\\').count();
+    trailing_slashes % 2 == 0
+}
+
+fn consume_quoted_span(rest: &mut &str, quote: char) -> bool {
+    let line_end = rest.find(['\n', '\r']).unwrap_or(rest.len());
+    if let Some(close_rel) = find_unescaped_quote(&rest[..line_end], quote) {
+        *rest = &rest[close_rel + quote.len_utf8()..];
+        true
+    } else {
+        *rest = &rest[line_end..];
+        false
+    }
 }
 
 fn write_secret_token(out: &mut String, token: &str, rest: &mut &str) {
@@ -159,11 +192,14 @@ fn write_secret_token(out: &mut String, token: &str, rest: &mut &str) {
         out.push_str(token);
         return;
     }
-    if token[1..].ends_with(q) || consume_quoted_span(rest, q) {
+    if (token.len() > 2 && ends_with_unescaped_quote(&token[1..], q))
+        || consume_quoted_span(rest, q)
+    {
         out.push(q);
         out.push_str(MASK);
         out.push(q);
     } else {
+        out.push(q);
         out.push_str(MASK);
     }
 }
@@ -189,12 +225,16 @@ fn token_redacted(token: &str) -> (String, NextSecret) {
         return (token.replacen(bare, MASK, 1), NextSecret::None);
     }
     let token = url_credentials(token);
-    let (token, unclosed_quote) = assignments(&token);
+    let (token, mut unclosed_quote) = assignments(&token);
+    let (token, colon_quote) = colon_flag(&token);
+    if unclosed_quote.is_none() {
+        unclosed_quote = colon_quote;
+    }
     let next = match unclosed_quote {
         Some(q) => NextSecret::Quoted(q),
         None => NextSecret::None,
     };
-    (colon_flag(&token), next)
+    (token, next)
 }
 
 /// `scheme://user:pass@host` without the user and password.
@@ -238,10 +278,25 @@ fn assignments(token: &str) -> (String, Option<char>) {
                     .filter(|c| matches!(c, '"' | '\''));
                 let start = i + 1 + usize::from(quote.is_some());
                 let mut k = start;
-                while k < chars.len() && !quote.map_or(value_end(chars[k].1), |q| chars[k].1 == q) {
+                let mut escaped = false;
+                while k < chars.len() {
+                    let ch = chars[k].1;
+                    if quote.is_some() && escaped {
+                        escaped = false;
+                        k += 1;
+                        continue;
+                    }
+                    if quote.is_some() && ch == '\\' {
+                        escaped = true;
+                        k += 1;
+                        continue;
+                    }
+                    if quote.map_or(value_end(ch), |q| ch == q) {
+                        break;
+                    }
                     k += 1;
                 }
-                if k > start {
+                if k > start || (quote.is_some() && k == chars.len()) {
                     let value_at = chars.get(start).map_or(token.len(), |c| c.0);
                     out.push_str(&token[copied..value_at]);
                     out.push_str(MASK);
@@ -260,20 +315,31 @@ fn assignments(token: &str) -> (String, Option<char>) {
     (out, unclosed_quote)
 }
 
-fn colon_flag(token: &str) -> String {
+fn colon_flag(token: &str) -> (String, Option<char>) {
     let prefix_len = if token.starts_with("--") {
         2
     } else if token.starts_with(['/', '-']) {
         1
     } else {
-        return token.to_owned();
+        return (token.to_owned(), None);
     };
     let (prefix, rest) = token.split_at(prefix_len);
     match rest.split_once(':') {
         Some((name, value)) if !value.is_empty() && is_secret_name(name) => {
-            format!("{prefix}{name}:{MASK}")
+            if let Some(q) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+                let inner = &value[1..];
+                if !inner.is_empty() && ends_with_unescaped_quote(inner, q) && value.len() > 2 {
+                    (format!("{prefix}{name}:{q}{MASK}{q}"), None)
+                } else if value.len() == 2 && inner == q.to_string() {
+                    (token.to_owned(), None)
+                } else {
+                    (format!("{prefix}{name}:{q}{MASK}"), Some(q))
+                }
+            } else {
+                (format!("{prefix}{name}:{MASK}"), None)
+            }
         }
-        _ => token.to_owned(),
+        _ => (token.to_owned(), None),
     }
 }
 
@@ -333,7 +399,7 @@ fn user_profile_paths(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
     let mut from = 0;
-    while let Some((rel, sep)) = [("\\users\\", b'\\'), ("/users/", b'/')]
+    while let Some((rel, _sep)) = [("\\users\\", b'\\'), ("/users/", b'/')]
         .into_iter()
         .filter_map(|(needle, sep)| lower[from..].find(needle).map(|pos| (pos, sep)))
         .min_by_key(|(pos, _)| *pos)
@@ -348,7 +414,7 @@ fn user_profile_paths(text: &str) -> String {
                 name,
                 "public" | "default" | "all users" | "default user" | "<user>"
             );
-        if !keep && end < lower.len() && text.as_bytes()[end] == sep {
+        if !keep && end < lower.len() && matches!(text.as_bytes()[end], b'\\' | b'/') {
             out.push_str(&text[copied..start]);
             out.push_str("<user>");
             copied = end;
@@ -438,6 +504,26 @@ mod tests {
             r("svc --password=\"my secret pass\" --port=80"),
             "svc --password=\"[redacted]\" --port=80"
         );
+        assert_eq!(
+            r("svc --password=\" hunter2\" --port=80"),
+            "svc --password=\"[redacted]\" --port=80"
+        );
+        assert_eq!(
+            r("svc --password \"my \\\"secret\\\" pass\" --port=80"),
+            "svc --password \"[redacted]\" --port=80"
+        );
+        assert_eq!(
+            r("svc /password:\"my secret pass\" --port=80"),
+            "svc /password:\"[redacted]\" --port=80"
+        );
+        assert_eq!(
+            r("svc --password \"unclosed secret"),
+            "svc --password \"[redacted]"
+        );
+        assert_eq!(
+            redact_secrets(r"C:\Users\Tim\app.exe create_time 123 --password=hunter2"),
+            r"C:\Users\Tim\app.exe create_time 123 --password=[redacted]"
+        );
     }
 
     #[test]
@@ -505,6 +591,10 @@ mod tests {
         assert_eq!(
             r("C:/Users/Alice/AppData/Local/app.exe and /Users/Public/y.exe"),
             "C:/Users/<user>/AppData/Local/app.exe and /Users/Public/y.exe"
+        );
+        assert_eq!(
+            r(r"C:\Users\Bo/AppData/Local/app.exe"),
+            r"C:\Users\<user>/AppData/Local/app.exe"
         );
         assert_eq!(
             r(r"C:\Users\someone\x.exe and C:\Users\Public\y.exe"),

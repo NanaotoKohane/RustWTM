@@ -202,6 +202,11 @@ impl PipeConnection {
         self.as_client(crate::security::thread_user_sid)?
     }
 
+    /// Integrity level of the client's token while impersonating it.
+    pub fn client_integrity(&self) -> Result<crate::control::Integrity> {
+        self.as_client(crate::security::thread_integrity)?
+    }
+
     /// Whether the client's (elevated) token is in BUILTIN\Administrators.
     pub fn client_is_admin(&self) -> Result<bool> {
         self.as_client(is_current_token_admin)?

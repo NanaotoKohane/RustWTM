@@ -382,6 +382,70 @@ impl PartialOrd for Integrity {
     }
 }
 
+pub(crate) fn token_integrity(token: &OwnedHandle) -> Result<Integrity> {
+    let mut len = 0u32;
+    // SAFETY: a null buffer only reports the required size.
+    let _ = unsafe { GetTokenInformation(token.raw(), TokenIntegrityLevel, None, 0, &mut len) };
+    if len == 0 || len > 4096 {
+        return Err(windows::core::Error::from_thread().into());
+    }
+    let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
+    // SAFETY: buf is writable for len bytes and aligned for the label.
+    unsafe {
+        GetTokenInformation(
+            token.raw(),
+            TokenIntegrityLevel,
+            Some(buf.as_mut_ptr().cast()),
+            len,
+            &mut len,
+        )?
+    };
+    integrity_from_label_buf(&buf, len as usize)
+}
+
+fn integrity_from_label_buf(buf: &[u64], needed: usize) -> Result<Integrity> {
+    if needed < size_of::<TOKEN_MANDATORY_LABEL>() || buf.len() * 8 < needed {
+        return Err(windows::core::Error::from(E_FAIL).into());
+    }
+    // SAFETY: on success the buffer holds a TOKEN_MANDATORY_LABEL whose
+    // SID points into `[buf_start, buf_start + needed)` and outlives these reads.
+    let rid = unsafe {
+        let buf_start = buf.as_ptr() as usize;
+        let buf_end = buf_start + needed;
+        let sid = (*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        let sid_addr = sid.0 as usize;
+        let Some(sid_hdr_end) = sid_addr.checked_add(8) else {
+            return Err(windows::core::Error::from(E_FAIL).into());
+        };
+        if sid.0.is_null() || sid_addr < buf_start || sid_hdr_end > buf_end {
+            return Err(windows::core::Error::from(E_FAIL).into());
+        }
+        let count = *((sid.0 as *const u8).add(1));
+        if count == 0 {
+            return Err(windows::core::Error::from(E_FAIL).into());
+        }
+        let Some(sid_end) = sid_hdr_end.checked_add(4 * usize::from(count)) else {
+            return Err(windows::core::Error::from(E_FAIL).into());
+        };
+        if sid_end > buf_end {
+            return Err(windows::core::Error::from(E_FAIL).into());
+        }
+        if !IsValidSid(sid).as_bool() {
+            return Err(windows::core::Error::from(E_FAIL).into());
+        }
+        let count_ptr = GetSidSubAuthorityCount(sid);
+        if count_ptr.is_null() || *count_ptr != count {
+            return Err(windows::core::Error::from(E_FAIL).into());
+        }
+        let auth_ptr = GetSidSubAuthority(sid, u32::from(count) - 1);
+        if auth_ptr.is_null() {
+            return Err(windows::core::Error::from(E_FAIL).into());
+        }
+        *auth_ptr
+    };
+    Ok(Integrity::from_rid(rid))
+}
+
 /// An open process handle.
 #[derive(Debug)]
 pub struct ProcessHandle {
@@ -474,7 +538,7 @@ impl ProcessHandle {
         // and the read: asked again, a few times, with the new size.
         const TOO_SMALL: [u32; 3] = [0xC000_0004, 0xC000_0023, 0x8000_0005];
         let mut attempts = 0;
-        let (buf, status) = loop {
+        let (buf, status, len) = loop {
             // u64 elements keep the UNICODE_STRING header aligned.
             let mut buf = vec![0u64; (len as usize).div_ceil(8).max(2)];
             let size = (buf.len() * 8) as u32;
@@ -490,12 +554,15 @@ impl ProcessHandle {
             };
             attempts += 1;
             if !TOO_SMALL.contains(&(status.0 as u32)) || attempts == 4 || len <= size {
-                break (buf, status);
+                break (buf, status, len);
             }
         };
         nt_ok("NtQueryInformationProcess", status)?;
-        // SAFETY: on success the buffer starts with a UNICODE_STRING whose
-        // text lies inside the same buffer.
+        let valid_bytes = usize::try_from(len).unwrap_or(0).min(buf.len() * 8);
+        if valid_bytes < size_of::<UNICODE_STRING>() {
+            return Err(unsupported());
+        }
+        // SAFETY: `valid_bytes` covers the UNICODE_STRING header and any in-bounds payload.
         let units = unsafe {
             let s = &*buf.as_ptr().cast::<UNICODE_STRING>();
             let byte_len = usize::from(s.Length);
@@ -503,7 +570,6 @@ impl ProcessHandle {
                 Vec::new()
             } else {
                 let buf_start = buf.as_ptr() as usize;
-                let buf_bytes = buf.len() * 8;
                 let ptr = s.Buffer.0 as usize;
                 let Some(rel) = ptr.checked_sub(buf_start) else {
                     return Err(unsupported());
@@ -511,10 +577,10 @@ impl ProcessHandle {
                 let Some(rel_end) = rel.checked_add(byte_len) else {
                     return Err(unsupported());
                 };
-                if rel_end > buf_bytes {
+                if rel_end > valid_bytes {
                     return Err(unsupported());
                 }
-                let bytes = std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf_bytes);
+                let bytes = std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), valid_bytes);
                 bytes[rel..rel_end]
                     .as_chunks::<2>()
                     .0
@@ -724,31 +790,7 @@ impl ProcessHandle {
             )?
         };
         let needed = len as usize;
-        if needed < size_of::<TOKEN_MANDATORY_LABEL>() || buf.len() * 8 < needed {
-            return Err(windows::core::Error::from(E_FAIL).into());
-        }
-        // SAFETY: on success the buffer holds a TOKEN_MANDATORY_LABEL whose
-        // SID points into the same buffer, which outlives these reads.
-        let rid = unsafe {
-            let sid = (*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
-            if sid.0.is_null() || !IsValidSid(sid).as_bool() {
-                return Err(windows::core::Error::from(E_FAIL).into());
-            }
-            let count_ptr = GetSidSubAuthorityCount(sid);
-            if count_ptr.is_null() {
-                return Err(windows::core::Error::from(E_FAIL).into());
-            }
-            let count = *count_ptr;
-            if count == 0 {
-                return Err(windows::core::Error::from(E_FAIL).into());
-            }
-            let auth_ptr = GetSidSubAuthority(sid, u32::from(count) - 1);
-            if auth_ptr.is_null() {
-                return Err(windows::core::Error::from(E_FAIL).into());
-            }
-            *auth_ptr
-        };
-        Ok(Integrity::from_rid(rid))
+        integrity_from_label_buf(&buf, needed)
     }
 
     /// The instruction set the process runs as.

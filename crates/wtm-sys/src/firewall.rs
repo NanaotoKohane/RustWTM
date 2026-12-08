@@ -30,12 +30,46 @@ fn invalid_firewall_path() -> crate::Error {
     .into()
 }
 
-/// Validates that `path` is a local plain `.exe` path and not a core Windows or RustWTM binary.
-pub fn validate_program_path(path: &str) -> Result<()> {
+fn rebuild_dos_path(path: &std::path::Path) -> String {
+    let mut out = String::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => {
+                let raw = p.as_os_str().to_string_lossy();
+                out.push_str(raw.strip_prefix(r"\\?\").unwrap_or(&raw));
+            }
+            std::path::Component::RootDir => out.push('\\'),
+            std::path::Component::Normal(seg) => {
+                if !out.ends_with('\\') {
+                    out.push('\\');
+                }
+                out.push_str(&seg.to_string_lossy());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn is_protected_program(dos_path: &str, windows_prefix: &str) -> bool {
+    let lower = dos_path.to_ascii_lowercase();
+    if lower.starts_with(windows_prefix) {
+        return true;
+    }
+    std::path::Path::new(dos_path).file_name().is_some_and(|n| {
+        n.eq_ignore_ascii_case("rustwtm.exe")
+            || n.eq_ignore_ascii_case("wtm.exe")
+            || n.eq_ignore_ascii_case("wtm-service.exe")
+            || n.eq_ignore_ascii_case("wtm-hardware.exe")
+    })
+}
+
+/// Validates and normalizes `path` as a local plain `.exe` path outside Windows and RustWTM binaries.
+pub fn validate_program_path(path: &str) -> Result<String> {
     if path.is_empty()
         || path
             .chars()
-            .any(|c| c.is_control() || matches!(c, '*' | '?' | '"' | '<' | '>' | '|'))
+            .any(|c| c.is_control() || matches!(c, '%' | '*' | '?' | '"' | '<' | '>' | '|'))
     {
         return Err(invalid_firewall_path());
     }
@@ -45,48 +79,38 @@ pub fn validate_program_path(path: &str) -> Result<()> {
     {
         return Err(invalid_firewall_path());
     }
-    let norm = path.replace('/', "\\").to_lowercase();
-    if let Ok(sys) = crate::shell::system_directory() {
-        let sys_norm = sys.to_string_lossy().replace('/', "\\").to_lowercase();
-        let sys_prefix = format!("{}\\", sys_norm.trim_end_matches('\\'));
-        if norm.starts_with(&sys_prefix) {
-            return Err(invalid_firewall_path());
-        }
-        if let Some(win) = sys.parent() {
-            let explorer = format!(
-                "{}\\explorer.exe",
-                win.to_string_lossy()
-                    .replace('/', "\\")
-                    .to_lowercase()
-                    .trim_end_matches('\\')
-            );
-            if norm == explorer {
-                return Err(invalid_firewall_path());
-            }
-        }
-    }
-    if p.file_name().is_some_and(|n| {
-        n.eq_ignore_ascii_case("rustwtm.exe")
-            || n.eq_ignore_ascii_case("wtm.exe")
-            || n.eq_ignore_ascii_case("wtm-service.exe")
-    }) {
+    let normalized = rebuild_dos_path(p);
+    let sys = crate::shell::system_directory()?;
+    let win_dir = sys
+        .parent()
+        .map(rebuild_dos_path)
+        .ok_or_else(invalid_firewall_path)?;
+    let win_prefix = format!("{}\\", win_dir.trim_end_matches('\\').to_ascii_lowercase());
+    if is_protected_program(&normalized, &win_prefix) {
         return Err(invalid_firewall_path());
     }
-    Ok(())
+    if p.exists() {
+        let canon = std::fs::canonicalize(p).map_err(|_| invalid_firewall_path())?;
+        let canon_dos = rebuild_dos_path(&canon);
+        if is_protected_program(&canon_dos, &win_prefix) {
+            return Err(invalid_firewall_path());
+        }
+    }
+    Ok(normalized)
 }
 
 /// Blocks the program at `path` in both directions.
 pub fn block(path: &str) -> Result<()> {
-    validate_program_path(path)?;
+    let normalized = validate_program_path(path)?;
     let _com = ComScope::enter();
     let rules = firewall_rules()?;
     let existing = group_rules(&rules)?;
     for direction in [NET_FW_RULE_DIR_IN, NET_FW_RULE_DIR_OUT] {
         let already = existing
             .iter()
-            .any(|r| same_program(&r.program, path) && r.direction == direction);
+            .any(|r| same_program(&r.program, &normalized) && r.direction == direction);
         if !already {
-            rules.add_block(path, direction)?;
+            rules.add_block(&normalized, direction)?;
         }
     }
     Ok(())
@@ -255,8 +279,8 @@ fn read_group_rule(rule: &INetFwRule) -> Option<GroupRule> {
 /// Windows paths are case-insensitive, and the firewall may hand a path back
 /// with different casing or slash style than it was given.
 fn same_program(a: &str, b: &str) -> bool {
-    a.replace('/', "\\")
-        .eq_ignore_ascii_case(&b.replace('/', "\\"))
+    rebuild_dos_path(std::path::Path::new(a))
+        .eq_ignore_ascii_case(&rebuild_dos_path(std::path::Path::new(b)))
 }
 
 /// A rule name that says whose it is, which way it blocks and for what, so
@@ -291,21 +315,29 @@ mod tests {
     #[test]
     fn program_paths_compare_without_case() {
         assert!(same_program(r"C:\A\B.exe", r"c:\a\b.EXE"));
-        assert!(same_program("C:/A/B.exe", r"c:\a\b.exe"));
+        assert!(same_program("C:/A//B.exe", r"\\?\c:\a\b.exe"));
         assert!(!same_program(r"C:\A\B.exe", r"C:\A\C.exe"));
     }
 
     #[test]
     fn validate_program_path_blocks_wildcards_traversal_and_protected_binaries() {
-        assert!(validate_program_path(r"C:\Tools\app.exe").is_ok());
+        assert_eq!(
+            validate_program_path("C:/Tools//app.exe").unwrap(),
+            r"C:\Tools\app.exe"
+        );
         for bad in [
             "",
             r"\\server\share\app.exe",
             r"C:\Tools\..\evil.exe",
+            r"C:\Tools\note.txt:app.exe",
             r"C:\Tools\app.dll",
             r"C:\Tools\*.exe",
+            r"C:\%SystemRoot%\app.exe",
             "C:\\Tools\\bad\n.exe",
             r"C:\Windows\System32\svchost.exe",
+            r"\\?\C:\Windows\System32\svchost.exe",
+            r"C:\Windows\\System32\svchost.exe",
+            r"C:\Windows\SysWOW64\svchost.exe",
             r"C:\Windows\explorer.exe",
             r"C:\Program Files\RustWTM\wtm-service.exe",
             r"C:\Users\me\rustwtm.exe",

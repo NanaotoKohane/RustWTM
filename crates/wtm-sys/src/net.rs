@@ -169,23 +169,31 @@ fn fetch(
 /// # Safety
 /// `buf` must hold a `T`-table: a `u32` count followed by that many `R` rows
 /// at offset `rows_offset`.
-unsafe fn rows<R: Copy>(buf: &[u64], rows_offset: usize) -> Vec<R> {
+unsafe fn rows<R: Copy>(buf: &[u64], rows_offset: usize) -> Result<Vec<R>> {
+    if buf.is_empty() {
+        return Ok(Vec::new());
+    }
     let total_bytes = buf.len() * 8;
+    let insufficient = || windows::core::Error::from(ERROR_INSUFFICIENT_BUFFER.to_hresult()).into();
     let Some(available) = total_bytes.checked_sub(rows_offset) else {
-        return Vec::new();
+        return Err(insufficient());
     };
     if total_bytes < size_of::<u32>() {
-        return Vec::new();
+        return Err(insufficient());
     }
     let base = buf.as_ptr().cast::<u8>();
     // SAFETY: `total_bytes >= size_of::<u32>()` and `rows_offset <= total_bytes` are checked above,
     // and each row read is unaligned within the verified slice bound.
     unsafe {
-        let declared = usize::try_from(base.cast::<u32>().read_unaligned()).unwrap_or(0);
+        let declared = usize::try_from(base.cast::<u32>().read_unaligned()).unwrap_or(usize::MAX);
         let max_rows = available.checked_div(size_of::<R>()).unwrap_or(0);
-        let count = declared.min(max_rows);
+        if declared > max_rows {
+            return Err(insufficient());
+        }
         let first = base.add(rows_offset).cast::<R>();
-        (0..count).map(|i| first.add(i).read_unaligned()).collect()
+        Ok((0..declared)
+            .map(|i| first.add(i).read_unaligned())
+            .collect())
     }
 }
 
@@ -226,7 +234,7 @@ pub fn connections() -> Result<Vec<Connection>> {
     })?;
     // SAFETY: filled by GetExtendedTcpTable(AF_INET, OWNER_PID_ALL).
     let tcp4_rows = unsafe {
-        rows::<MIB_TCPROW_OWNER_PID>(&tcp4, std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table))
+        rows::<MIB_TCPROW_OWNER_PID>(&tcp4, std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table))?
     };
     let mut listeners = HashSet::new();
     if tcp4_rows.iter().any(|r| r.dwState == 0) {
@@ -235,18 +243,14 @@ pub fn connections() -> Result<Vec<Connection>> {
             // SAFETY: p is absent or points to size writable bytes; same
             // documented row layout as OWNER_PID_ALL, filtered by the OS.
             unsafe { GetExtendedTcpTable(p, size, false, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0) }
-        }) {
+        }) && let Ok(rows) = unsafe {
             // SAFETY: successful IPv4 OWNER_PID_LISTENER query above.
-            listeners.extend(
-                unsafe {
-                    rows::<MIB_TCPROW_OWNER_PID>(
-                        &table,
-                        std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table),
-                    )
-                }
-                .iter()
-                .map(key4),
-            );
+            rows::<MIB_TCPROW_OWNER_PID>(
+                &table,
+                std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table),
+            )
+        } {
+            listeners.extend(rows.iter().map(key4));
         }
     }
     for r in tcp4_rows {
@@ -267,7 +271,7 @@ pub fn connections() -> Result<Vec<Connection>> {
     })?;
     // SAFETY: filled by GetExtendedTcpTable(AF_INET6, OWNER_PID_ALL).
     let tcp6_rows = unsafe {
-        rows::<MIB_TCP6ROW_OWNER_PID>(&tcp6, std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table))
+        rows::<MIB_TCP6ROW_OWNER_PID>(&tcp6, std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table))?
     };
     listeners.clear();
     if tcp6_rows.iter().any(|r| r.dwState == 0)
@@ -277,18 +281,15 @@ pub fn connections() -> Result<Vec<Connection>> {
                 GetExtendedTcpTable(p, size, false, AF_INET6, TCP_TABLE_OWNER_PID_LISTENER, 0)
             }
         })
+        && let Ok(rows) = unsafe {
+            // SAFETY: successful IPv6 OWNER_PID_LISTENER query above.
+            rows::<MIB_TCP6ROW_OWNER_PID>(
+                &table,
+                std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table),
+            )
+        }
     {
-        // SAFETY: successful IPv6 OWNER_PID_LISTENER query above.
-        listeners.extend(
-            unsafe {
-                rows::<MIB_TCP6ROW_OWNER_PID>(
-                    &table,
-                    std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table),
-                )
-            }
-            .iter()
-            .map(key6),
-        );
+        listeners.extend(rows.iter().map(key6));
     }
     for r in tcp6_rows {
         let state = confirmed_state(r.dwState, &key6(&r), &listeners);
@@ -308,7 +309,7 @@ pub fn connections() -> Result<Vec<Connection>> {
     })?;
     // SAFETY: filled by GetExtendedUdpTable(AF_INET, OWNER_PID).
     for r in unsafe {
-        rows::<MIB_UDPROW_OWNER_PID>(&udp4, std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table))
+        rows::<MIB_UDPROW_OWNER_PID>(&udp4, std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table))?
     } {
         out.push(Connection {
             protocol: Protocol::Udp,
@@ -325,7 +326,7 @@ pub fn connections() -> Result<Vec<Connection>> {
     })?;
     // SAFETY: filled by GetExtendedUdpTable(AF_INET6, OWNER_PID).
     for r in unsafe {
-        rows::<MIB_UDP6ROW_OWNER_PID>(&udp6, std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table))
+        rows::<MIB_UDP6ROW_OWNER_PID>(&udp6, std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table))?
     } {
         out.push(Connection {
             protocol: Protocol::Udp,
@@ -536,8 +537,12 @@ mod tests {
         let buf = fetch(&hint, |_, _| 0).unwrap();
         assert!(buf.is_empty());
         // SAFETY: an empty buffer is never dereferenced.
-        let parsed = unsafe { rows::<MIB_TCPROW_OWNER_PID>(&buf, 4) };
+        let parsed = unsafe { rows::<MIB_TCPROW_OWNER_PID>(&buf, 4) }.unwrap();
         assert!(parsed.is_empty());
+
+        let bad = [10u64];
+        // SAFETY: `bad` is non-empty and its declared count exceeds the buffer size.
+        assert!(unsafe { rows::<MIB_TCPROW_OWNER_PID>(&bad, 4) }.is_err());
     }
 
     #[test]

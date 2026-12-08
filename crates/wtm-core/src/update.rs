@@ -98,17 +98,47 @@ pub fn is_trusted_release_url(url: &str) -> bool {
         || host.eq_ignore_ascii_case("release-assets.githubusercontent.com")
 }
 
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn safe_msi_filename(url: &str) -> Result<&str, String> {
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("unsafe installer filename in URL".into());
     }
     let path_part = url.split(['?', '#']).next().unwrap_or("");
     let name = path_part.rsplit('/').next().unwrap_or("");
+    let stem = name.split('.').next().unwrap_or("");
     if name.is_empty()
         || name == "."
         || name == ".."
         || name.contains("..")
         || name.contains(['\\', ':', '"'])
+        || is_windows_reserved_stem(stem)
         || !name.to_ascii_lowercase().ends_with(".msi")
     {
         return Err(format!("unsafe installer filename in URL: {name}"));
@@ -482,8 +512,10 @@ fn elevate(script: &str) -> String {
 /// cannot be written.
 fn launcher(elevate: &str, outcome: &Path, version: Version, relaunch: &str) -> String {
     let (a, b, c) = version;
+    let pinned = crate::PINNED_PS_MODULE_PATH;
     format!(
-        "$r = 'failed 0'\n\
+        "{pinned}\
+         $r = 'failed 0'\n\
          try {{\n\
          $p = {elevate}\n\
          $r = 'exit ' + $p.ExitCode\n\
@@ -526,10 +558,11 @@ fn publisher_check(own: &Path) -> String {
 fn elevated_install(msi: &Download, own: Option<&Path>) -> String {
     let hash: String = msi.sha256.iter().map(|b| format!("{b:02X}")).collect();
     let signed = own.map_or_else(String::new, publisher_check);
+    let pinned = crate::PINNED_PS_MODULE_PATH;
     format!(
         "$ErrorActionPreference = 'Stop'\n\
-         $env:PSModulePath = Join-Path $PSHOME 'Modules'\n\
-         $dir = Join-Path $env:SystemRoot ('Temp\\rustwtm-update-' + [Guid]::NewGuid().ToString('N'))\n\
+         {pinned}\
+         $dir = [System.IO.Path]::Combine($env:SystemRoot, ('Temp\\rustwtm-update-' + [Guid]::NewGuid().ToString('N')))\n\
          New-Item -ItemType Directory -Path $dir | Out-Null\n\
          try {{\n\
          $acl = New-Object Security.AccessControl.DirectorySecurity\n\
@@ -1207,10 +1240,22 @@ mod tests {
                 "https://github.com/o/r/releases/download/v1/..".into(),
                 "https://github.com/o/r/releases/download/v1/a.msi.sha256".into(),
             )),
-            ..none
+            ..none.clone()
         };
         assert!(
             download(&bad_name, &dir)
+                .unwrap_err()
+                .contains("unsafe installer filename")
+        );
+        let reserved = Release {
+            msi: Some((
+                "https://github.com/o/r/releases/download/v1/NUL.msi".into(),
+                "https://github.com/o/r/releases/download/v1/a.msi.sha256".into(),
+            )),
+            ..none
+        };
+        assert!(
+            download(&reserved, &dir)
                 .unwrap_err()
                 .contains("unsafe installer filename")
         );

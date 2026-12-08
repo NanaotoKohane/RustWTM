@@ -104,11 +104,11 @@ impl Server {
 fn format_tool_outcome(outcome: Result<String, String>) -> Value {
     match outcome {
         Ok(text) => {
-            let text = wtm_ai::redact::redact(&text);
+            let text = wtm_ai::redact_secrets(&text);
             json!({ "content": [{ "type": "text", "text": text }] })
         }
         Err(e) => {
-            let e = wtm_ai::redact::redact(&e);
+            let e = wtm_ai::redact_secrets(&e);
             json!({ "content": [{ "type": "text", "text": e }], "isError": true })
         }
     }
@@ -409,11 +409,13 @@ mod tests {
     #[test]
     fn stale_create_times_are_refused_before_acting() {
         let me = std::process::id();
-        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"suspend_process","arguments":{"pid":me,"create_time":1}}});
-        let replies = talk(&[call], true);
-        assert_eq!(replies[0]["result"]["isError"], true);
-        let text = replies[0]["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("another process"), "{text}");
+        for stale_ct in [json!(1), json!("1")] {
+            let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"suspend_process","arguments":{"pid":me,"create_time":stale_ct}}});
+            let replies = talk(&[call], true);
+            assert_eq!(replies[0]["result"]["isError"], true);
+            let text = replies[0]["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("another process"), "{text}");
+        }
         let list = json!({"jsonrpc":"2.0","id":2,"method":"tools/list"});
         let replies = talk(&[list], true);
         let tools = replies[0]["result"]["tools"].as_array().unwrap();
@@ -425,7 +427,13 @@ mod tests {
             json!(["pid", "create_time", "priority"])
         );
         assert!(priority["inputSchema"]["properties"]["priority"].is_object());
-        for bad_ct in [None, Some(json!(0)), Some(json!("0")), Some(json!(-1))] {
+        for bad_ct in [
+            None,
+            Some(json!(0)),
+            Some(json!("0")),
+            Some(json!(-1)),
+            Some(json!(0.5)),
+        ] {
             let mut args = json!({"pid": me});
             if let Some(ct) = bad_ct {
                 args["create_time"] = ct;
@@ -516,5 +524,17 @@ mod tests {
         assert_eq!(err["isError"], true);
         let err_text = err["content"][0]["text"].as_str().unwrap();
         assert!(!err_text.contains("gsk_"), "{err_text}");
+
+        let path_kept = format_tool_outcome(Ok(
+            r"C:\Users\Tim\app.exe --token sk-ant-api03-abcdefghijklmnopqrstuvwxyz create_time"
+                .into(),
+        ));
+        let path_text = path_kept["content"][0]["text"].as_str().unwrap();
+        assert!(
+            path_text.contains(r"C:\Users\Tim\app.exe")
+                && path_text.contains("create_time")
+                && !path_text.contains("sk-ant-"),
+            "{path_text}"
+        );
     }
 }

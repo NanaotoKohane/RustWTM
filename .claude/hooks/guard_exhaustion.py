@@ -37,14 +37,15 @@ PATTERNS = [
 
 
 def strings(value):
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict):
-        for v in value.values():
-            yield from strings(v)
-    elif isinstance(value, list):
-        for v in value:
-            yield from strings(v)
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            yield current
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
 
 
 def main():
@@ -53,8 +54,11 @@ def main():
     except ValueError as exc:
         print(f"Blocked: invalid hook payload JSON ({exc}).", file=sys.stderr)
         return 2
+    if not isinstance(payload, dict):
+        print("Blocked: hook payload must be a JSON object.", file=sys.stderr)
+        return 2
     for raw_text in strings(payload.get("tool_input", {})):
-        normalized = re.sub(r"(?<=[0-9a-fA-F])_(?=[0-9a-fA-F])", "", raw_text)
+        normalized = re.sub(r"(?<=[0-9a-fA-FxXoObB])_+(?=[0-9a-fA-F])", "", raw_text)
         for text in (raw_text, normalized):
             for pattern, what in PATTERNS:
                 m = re.search(pattern, text, re.IGNORECASE)
@@ -74,4 +78,8 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print(f"Blocked: guard error ({exc}).", file=sys.stderr)
+        sys.exit(2)

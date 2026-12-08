@@ -44,8 +44,8 @@ pub struct Paths {
     pub pipe: String,
     /// Where blocked programs are registered.
     pub block_root: BlockRoot,
-    /// Command run instead of a blocked program; `None` disables blocking.
-    pub block_debugger: Option<String>,
+    /// Command run instead of a blocked program, or why blocking is disabled.
+    pub block_debugger: Result<String, &'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,21 +83,31 @@ pub fn default_data_dir() -> PathBuf {
 
 /// The command Windows runs instead of a blocked program: the GUI next to
 /// this executable, which tells the user and exits.
-fn block_debugger() -> Option<String> {
-    let gui = std::env::current_exe().ok()?.with_file_name("rustwtm.exe");
-    if !gui.exists() || wtm_sys::security::ensure_only_admins_control(&gui).is_err() {
-        return None;
+fn block_debugger() -> Result<String, &'static str> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Err("rustwtm.exe not found next to the service");
+    };
+    let gui = exe.with_file_name("rustwtm.exe");
+    if !gui.exists() {
+        return Err("rustwtm.exe not found next to the service");
     }
-    Some(format!("\"{}\" --blocked", gui.display()))
+    if wtm_sys::security::ensure_only_admins_control(&gui).is_err() {
+        return Err("rustwtm.exe has untrusted ACLs");
+    }
+    Ok(format!("\"{}\" --blocked", gui.display()))
 }
 
-fn open_blocker(root: &BlockRoot, debugger: Option<String>, events: &EventLog) -> Option<Blocker> {
-    let Some(debugger) = debugger else {
-        events.warn(
-            None,
-            "program blocking disabled: rustwtm.exe not found next to the service",
-        );
-        return None;
+fn open_blocker(
+    root: &BlockRoot,
+    debugger: Result<String, &'static str>,
+    events: &EventLog,
+) -> Option<Blocker> {
+    let debugger = match debugger {
+        Ok(d) => d,
+        Err(reason) => {
+            events.warn(None, format!("program blocking disabled: {reason}"));
+            return None;
+        }
     };
     let opened = match root {
         BlockRoot::System => Blocker::system(debugger),
@@ -1244,7 +1254,7 @@ mod tests {
         let paths = Paths {
             pipe: format!(r"\\.\pipe\wtm-engine-test-{}", std::process::id()),
             block_root: BlockRoot::User(block_key.clone()),
-            block_debugger: Some("blocked-test --blocked".into()),
+            block_debugger: Ok("blocked-test --blocked".into()),
             ..Paths::under(&dir)
         };
         let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
@@ -1448,14 +1458,25 @@ mod tests {
                 .map(|e| e.message)
                 .collect::<Vec<_>>()
         };
-        assert!(open_blocker(&root, None, &events).is_none());
+        assert!(
+            open_blocker(
+                &root,
+                Err("rustwtm.exe not found next to the service"),
+                &events
+            )
+            .is_none()
+        );
+        assert!(open_blocker(&root, Err("rustwtm.exe has untrusted ACLs"), &events).is_none());
         sync_blocks(None, &Config::default(), &events);
         assert_eq!(
             messages(),
-            ["program blocking disabled: rustwtm.exe not found next to the service"]
+            [
+                "program blocking disabled: rustwtm.exe not found next to the service",
+                "program blocking disabled: rustwtm.exe has untrusted ACLs",
+            ]
         );
 
-        let b = open_blocker(&root, Some("x --blocked".into()), &events).unwrap();
+        let b = open_blocker(&root, Ok("x --blocked".into()), &events).unwrap();
         let mut config = Config {
             block: vec!["a.exe".into()],
             ..Config::default()
@@ -1501,7 +1522,7 @@ mod tests {
         hkcu.delete_subkey_all(&key).unwrap();
 
         // The real key needs elevation; without it blocking is disabled.
-        let system = open_blocker(&BlockRoot::System, Some("x".into()), &events);
+        let system = open_blocker(&BlockRoot::System, Ok("x".into()), &events);
         assert_eq!(system.is_some(), Blocker::system("x".into()).is_ok());
     }
 

@@ -8,8 +8,9 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 /// PowerShell statement (semicolon- and newline-terminated) prepended to
-/// `-Command` scripts to lock `$env:PSModulePath` to system module roots.
-pub const PINNED_PS_MODULE_PATH: &str = "$env:PSModulePath = (Join-Path $PSHOME 'Modules') + ';' + (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'WindowsPowerShell/Modules');\n";
+/// `-Command` scripts to lock `$env:PSModulePath` to system module roots
+/// using `.NET` static calls before any PowerShell cmdlets resolve.
+pub const PINNED_PS_MODULE_PATH: &str = "$env:PSModulePath = [System.IO.Path]::Combine($PSHOME, 'Modules') + ';' + [System.IO.Path]::Combine([System.Environment]::GetFolderPath('ProgramFiles'), 'WindowsPowerShell\\Modules');\n";
 
 fn verified_system_binary(base: &Path, relative: &str) -> Result<PathBuf, String> {
     let rel = Path::new(relative);
@@ -202,6 +203,7 @@ mod tests {
     fn system_helpers_resolve_trusted_binaries_and_reject_traversal() {
         let ps = system_powershell().unwrap();
         assert!(ps.is_file());
+        assert!(!PINNED_PS_MODULE_PATH.contains("Join-Path"));
         assert!(windows_executable("explorer.exe").unwrap().is_file());
         assert!(system_executable("").is_err());
         assert!(system_executable("..\\explorer.exe").is_err());

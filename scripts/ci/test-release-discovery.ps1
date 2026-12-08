@@ -67,5 +67,24 @@ foreach ($repository in 'ersinkoc/RustWTM','rustwtm/rustwtm') {
     try { $null = Get-ReleaseFiles 'v0.28.0' (Join-Path $env:TEMP 'rustwtm-discovery-never-written') }
     catch { if ($_.Exception.Message -notlike '*has no*sha256*') { throw }; $rejected = $true }
     if (-not $rejected -or $script:requests.Count -ne 1) { throw 'Missing checksum reached download' }
+
+    foreach ($badTag in "v0.28.0`n", '../other') {
+        $script:requests.Clear()
+        $rejected = $false
+        try { $null = Get-ReleaseFiles $badTag (Join-Path $env:TEMP 'rustwtm-discovery-never-written') }
+        catch { if ($_.Exception.Message -notlike 'Invalid release version tag*') { throw }; $rejected = $true }
+        if (-not $rejected -or $script:requests.Count -ne 0) { throw "Invalid tag reached network: $badTag" }
+    }
+    foreach ($badUrl in 'https://evil.example/a.zip', "https://github.com/a.zip`n") {
+        $script:requests.Clear()
+        $script:release.assets = @(
+            [pscustomobject]@{ name = $Asset; browser_download_url = $badUrl },
+            [pscustomobject]@{ name = "$Asset.sha256"; browser_download_url = ($script:zipUrl + '.sha256') }
+        )
+        $rejected = $false
+        try { $null = Get-ReleaseFiles 'v0.28.0' (Join-Path $env:TEMP 'rustwtm-discovery-never-written') }
+        catch { if ($_.Exception.Message -notlike 'Untrusted release asset download URL*') { throw }; $rejected = $true }
+        if (-not $rejected -or $script:requests.Count -ne 1) { throw "Untrusted URL reached download: $badUrl" }
+    }
 }
 Write-Output 'PASS: identity-based latest/tag discovery before/after transfer, paired assets, checksum and missing-asset rejection; no install or payload writes'

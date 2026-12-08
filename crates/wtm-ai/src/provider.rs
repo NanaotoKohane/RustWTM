@@ -176,7 +176,7 @@ impl<T: Transport> Client<T> {
                 Some(status),
                 format!(
                     "the provider's answer is not JSON: {}",
-                    crate::redact::redact(&snippet(&String::from_utf8_lossy(&reply)))
+                    snippet(&crate::redact::redact(&bounded_utf8(&reply)))
                 ),
             )
         })
@@ -408,10 +408,16 @@ fn error_text(status: u16, body: &[u8]) -> String {
         _ => "the request failed",
     };
     let detail = message
-        .or_else(|| (!body.is_empty()).then(|| String::from_utf8_lossy(body).into_owned()))
-        .map(|m| format!(": {}", crate::redact::redact(&snippet(&m))))
+        .or_else(|| (!body.is_empty()).then(|| bounded_utf8(body)))
+        .map(|m| format!(": {}", snippet(&crate::redact::redact(&m))))
         .unwrap_or_default();
     format!("{what} (HTTP {status}){detail}")
+}
+
+fn bounded_utf8(body: &[u8]) -> String {
+    const CAP: usize = 16 * 1024;
+    let slice = if body.len() > CAP { &body[..CAP] } else { body };
+    String::from_utf8_lossy(slice).into_owned()
 }
 
 fn snippet(text: &str) -> String {
@@ -630,6 +636,12 @@ mod tests {
         let redacted = error_text(401, echoed);
         assert!(!redacted.contains("sk-ant-"), "{redacted}");
         assert!(redacted.contains("[redacted]"), "{redacted}");
+        let boundary = format!(
+            "{} sk-ant-api03-abcdefghijklmnopqrstuvwxyz012345",
+            "a".repeat(290)
+        );
+        let cut_redacted = error_text(400, boundary.as_bytes());
+        assert!(!cut_redacted.contains("sk-ant-"), "{cut_redacted}");
         let fake = Fake::new(307, json!({}));
         let client =
             Client::new(cfg(ProviderKind::Anthropic, ""), Some("k".into()), &fake).unwrap();

@@ -355,7 +355,7 @@ pub fn only_admins_control(path: &Path) -> Result<bool> {
 }
 
 /// Returns whether `path` starts with a local drive letter prefix (`C:\...` or
-/// `\\?\C:\...`) and has only normal path components with no traversal or UNC.
+/// `\\?\C:\...`) and has only normal path components without traversal, UNC, or ADS colons.
 pub fn is_plain_local_disk_path(path: &Path) -> bool {
     let mut comps = path.components();
     let Some(std::path::Component::Prefix(prefix)) = comps.next() else {
@@ -370,7 +370,10 @@ pub fn is_plain_local_disk_path(path: &Path) -> bool {
     if !matches!(comps.next(), Some(std::path::Component::RootDir)) {
         return false;
     }
-    comps.all(|c| matches!(c, std::path::Component::Normal(_)))
+    comps.all(|c| match c {
+        std::path::Component::Normal(seg) => !seg.to_string_lossy().contains(':'),
+        _ => false,
+    })
 }
 
 /// Fails closed unless `path` exists and is controlled solely by built-in
@@ -658,6 +661,21 @@ pub fn process_user_sid(pid: u32) -> Result<String> {
     // SAFETY: `raw` receives a token handle closed by `OwnedHandle`.
     unsafe { OpenProcessToken(process.raw(), TOKEN_QUERY, &mut raw)? };
     token_user_sid(&OwnedHandle::new(raw))
+}
+
+/// Returns the integrity level of the current thread's impersonation token.
+pub fn thread_integrity() -> Result<crate::control::Integrity> {
+    use windows::Win32::Security::TOKEN_QUERY;
+    use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+    let mut raw = windows::Win32::Foundation::HANDLE::default();
+    // SAFETY: `raw` receives an impersonation token handle closed by `OwnedHandle`.
+    unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut raw)? };
+    crate::control::token_integrity(&OwnedHandle::new(raw))
+}
+
+/// Returns the integrity level of process `pid`.
+pub fn process_integrity(pid: u32) -> Result<crate::control::Integrity> {
+    crate::control::ProcessHandle::open(pid, crate::control::Access::QUERY)?.integrity()
 }
 
 fn token_user_sid(token: &OwnedHandle) -> Result<String> {
@@ -1111,6 +1129,9 @@ mod tests {
             r"\\server\share\app.exe"
         )));
         assert!(!is_plain_local_disk_path(Path::new(r"C:\Tools\..\app.exe")));
+        assert!(!is_plain_local_disk_path(Path::new(
+            r"C:\Tools\note.txt:app.exe"
+        )));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

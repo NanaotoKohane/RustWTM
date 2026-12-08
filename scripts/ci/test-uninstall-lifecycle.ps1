@@ -16,6 +16,10 @@ foreach ($name in 'Get-UninstallTarget', 'Invoke-RustWTMMaintenance', 'Remove-Ru
         if (-not $body.Contains('& $Exe $Command')) { throw 'Native-command seam has changed' }
         $body = $body.Replace('& $Exe $Command', 'Invoke-NativeFixture $Exe $Command')
     }
+    if ($name -eq 'Invoke-UninstallCopy') {
+        if (-not $body.Contains('& $psExe @arguments')) { throw 'Child-shell seam has changed' }
+        $body = $body.Replace('& $psExe @arguments', 'Invoke-PowerShellFixture $psExe @arguments')
+    }
     . ([scriptblock]::Create($body))
 }
 
@@ -246,7 +250,9 @@ function Copy-Item { param($LiteralPath, $Destination, [switch]$Force)
         $Destination -ine (Join-Path $script:copyDir 'uninstall.ps1')) { throw 'Wrong temporary copy paths' }
     $script:trace.Add('temp-copy')
 }
-function powershell.exe {
+function Invoke-PowerShellFixture {
+    param([string]$Exe)
+    if ($Exe -notlike '*\WindowsPowerShell\v1.0\powershell.exe') { throw "Unexpected PowerShell host: $Exe" }
     if ($env:RUSTWTM_UNINSTALL_COPY -ne '1') { throw 'Child launch marker was not set' }
     $script:trace.Add('child')
     $script:childArguments = @($args)

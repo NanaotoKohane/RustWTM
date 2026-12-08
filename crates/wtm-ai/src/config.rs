@@ -381,7 +381,9 @@ impl AiConfig {
         if url.is_empty() {
             return Some("enter the API address (base URL) of the server".into());
         }
-        if self.base_url.chars().any(char::is_control) || url.chars().any(char::is_whitespace) {
+        if self.base_url.chars().any(char::is_control)
+            || url.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
             return Some("the API address contains whitespace or control characters".into());
         }
         let lower = url.to_ascii_lowercase();

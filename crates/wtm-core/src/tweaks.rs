@@ -161,6 +161,45 @@ fn op_key(op: &TweakOp, idx: usize) -> String {
     }
 }
 
+enum TaskQueryState {
+    Enabled,
+    Disabled,
+    Missing,
+    QueryFailed,
+}
+
+fn query_task_state(task: &str) -> TaskQueryState {
+    let Ok(exe) = crate::system_executable("schtasks.exe") else {
+        return TaskQueryState::QueryFailed;
+    };
+    let Ok(out) = Command::new(exe)
+        .args(["/Query", "/TN", task, "/FO", "LIST"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return TaskQueryState::QueryFailed;
+    };
+    if out.status.success() {
+        let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        return if text.contains("disabled") {
+            TaskQueryState::Disabled
+        } else {
+            TaskQueryState::Enabled
+        };
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("cannot find")
+        || lower.contains("does not exist")
+        || lower.contains("0x80070002")
+        || stderr.contains("見つかりません")
+    {
+        TaskQueryState::Missing
+    } else {
+        TaskQueryState::QueryFailed
+    }
+}
+
 fn run_schtasks_change(task: &str, flag: &str) -> Result<(), String> {
     let exe = crate::system_executable("schtasks.exe")?;
     let out = Command::new(exe)
@@ -199,23 +238,10 @@ fn read_op_applied(op: &TweakOp) -> bool {
         TweakOp::HkcuEmptyKey(path) => root_key(false)
             .open_subkey_with_flags(path, KEY_READ)
             .is_ok(),
-        TweakOp::DisableTask(task) => {
-            let Ok(exe) = crate::system_executable("schtasks.exe") else {
-                return false;
-            };
-            let Ok(out) = Command::new(exe)
-                .args(["/Query", "/TN", task, "/FO", "LIST"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-            else {
-                return false;
-            };
-            if !out.status.success() {
-                return true;
-            }
-            let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-            text.contains("disabled")
-        }
+        TweakOp::DisableTask(task) => matches!(
+            query_task_state(task),
+            TaskQueryState::Disabled | TaskQueryState::Missing
+        ),
     }
 }
 
@@ -283,15 +309,19 @@ pub fn apply_tweak(id: &str) -> Result<(), String> {
                         .map_err(|e| format!("{path}: {e}"))?;
                     let _ = k.set_value("", &"");
                 }
-                TweakOp::DisableTask(task) => {
-                    let already_applied = read_op_applied(op);
-                    entry_map
-                        .entry(key_id)
-                        .or_insert(BackupEntry::TaskEnabled(!already_applied));
-                    if !already_applied {
-                        run_schtasks_change(task, "/Disable")?;
+                TweakOp::DisableTask(task) => match query_task_state(task) {
+                    TaskQueryState::Disabled | TaskQueryState::Missing => {
+                        entry_map
+                            .entry(key_id)
+                            .or_insert(BackupEntry::TaskEnabled(false));
                     }
-                }
+                    TaskQueryState::Enabled | TaskQueryState::QueryFailed => {
+                        run_schtasks_change(task, "/Disable")?;
+                        entry_map
+                            .entry(key_id)
+                            .or_insert(BackupEntry::TaskEnabled(true));
+                    }
+                },
             }
             done += 1;
         }
@@ -318,6 +348,7 @@ pub fn undo_tweak(id: &str) -> Result<(), String> {
         return Err("No saved backup exists for this tweak".into());
     };
 
+    let mut errors = Vec::new();
     for (idx, op) in tweak.ops.iter().enumerate() {
         let key_id = op_key(op, idx);
         let Some(prev) = entry_map.get(&key_id) else {
@@ -333,13 +364,17 @@ pub fn undo_tweak(id: &str) -> Result<(), String> {
                     }
                 }
                 BackupEntry::Dword(v) => {
-                    if let Ok((k, _)) = root_key(*hklm).create_subkey(path) {
-                        k.set_value(name, v).map_err(|e| e.to_string())?;
+                    if let Ok((k, _)) = root_key(*hklm).create_subkey(path)
+                        && let Err(e) = k.set_value(name, v)
+                    {
+                        errors.push(format!("{path}\\{name}: {e}"));
                     }
                 }
                 BackupEntry::String(v) => {
-                    if let Ok((k, _)) = root_key(*hklm).create_subkey(path) {
-                        k.set_value(name, v).map_err(|e| e.to_string())?;
+                    if let Ok((k, _)) = root_key(*hklm).create_subkey(path)
+                        && let Err(e) = k.set_value(name, v)
+                    {
+                        errors.push(format!("{path}\\{name}: {e}"));
                     }
                 }
                 _ => {}
@@ -350,14 +385,20 @@ pub fn undo_tweak(id: &str) -> Result<(), String> {
                 }
             }
             TweakOp::DisableTask(task) => {
-                if matches!(prev, BackupEntry::TaskEnabled(true)) {
-                    run_schtasks_change(task, "/Enable")?;
+                if matches!(prev, BackupEntry::TaskEnabled(true))
+                    && let Err(e) = run_schtasks_change(task, "/Enable")
+                    && !matches!(query_task_state(task), TaskQueryState::Missing)
+                {
+                    errors.push(format!("{task}: {e}"));
                 }
             }
         }
     }
 
     save_backups(&backups)?;
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
     Ok(())
 }
 

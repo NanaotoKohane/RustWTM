@@ -22,6 +22,15 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$trustedModuleRoots = @(
+    [IO.Path]::Combine([Environment]::GetFolderPath('System'), 'WindowsPowerShell', 'v1.0', 'Modules'),
+    [IO.Path]::Combine([Environment]::GetFolderPath('ProgramFiles'), 'WindowsPowerShell', 'Modules')
+)
+$pfRoot = [Environment]::GetFolderPath('ProgramFiles').TrimEnd('\') + '\'
+if ($PSHOME -and [IO.Path]::GetFullPath($PSHOME).StartsWith($pfRoot, [StringComparison]::OrdinalIgnoreCase)) {
+    $trustedModuleRoots = @([IO.Path]::Combine($PSHOME, 'Modules')) + $trustedModuleRoots
+}
+$env:PSModulePath = $trustedModuleRoots -join ';'
 $ServiceName = 'RustWTM'
 
 function Write-Step([string]$Message) {
@@ -143,7 +152,8 @@ function Invoke-UninstallCopy([string]$Self, [string]$Dir, [switch]$RemoveData) 
         $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $copy, '-InstallDir', $Dir)
         if ($RemoveData) { $arguments += '-RemoveData' }
         $PSNativeCommandUseErrorActionPreference = $false
-        & (Join-Path $PSHOME 'powershell.exe') @arguments | Out-Host
+        $psExe = [IO.Path]::Combine([Environment]::GetFolderPath('System'), 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+        & $psExe @arguments | Out-Host
         return $LASTEXITCODE
     } finally {
         $env:RUSTWTM_UNINSTALL_COPY = $oldMarker

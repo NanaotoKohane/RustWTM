@@ -107,10 +107,24 @@ pub fn is_safe_cleanup_path(path: &Path) -> bool {
     wtm_sys::security::is_plain_local_disk_path(path) && path.components().count() >= 4
 }
 
-/// A target directory that is itself a link or junction is not followed.
+/// A target directory and every ancestor directory above it (after the drive
+/// root) must be real directories with no NTFS reparse point or junction.
 fn is_plain_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .is_ok_and(|md| md.is_dir() && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+    let mut cur = PathBuf::new();
+    for (idx, comp) in path.components().enumerate() {
+        cur.push(comp.as_os_str());
+        // Skip drive prefix (`C:`) and root backslash (`C:\`).
+        if idx < 2 {
+            continue;
+        }
+        let Ok(md) = fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if !md.is_dir() || md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    !cur.as_os_str().is_empty()
 }
 
 fn walk_dir(
@@ -589,9 +603,12 @@ mod tests {
         let base =
             std::env::temp_dir().join(format!("wtm_cleanup_junction_{}", std::process::id()));
         let victim = base.join("victim");
-        fs::create_dir_all(&victim).unwrap();
+        let victim_sub = victim.join("sub");
+        fs::create_dir_all(&victim_sub).unwrap();
         fs::write(victim.join("keep.txt"), b"keep").unwrap();
         fs::write(victim.join("thumbcache_1.db"), b"keep").unwrap();
+        fs::write(victim_sub.join("deep.tmp"), b"keep").unwrap();
+        fs::write(victim_sub.join("thumbcache_2.db"), b"keep").unwrap();
         let link = base.join("link");
         let made = std::process::Command::new("cmd")
             .args(["/D", "/C", "mklink", "/J"])
@@ -609,12 +626,19 @@ mod tests {
             min_age: None,
             targets: vec![
                 CleanupTarget::Dir(link.clone()),
+                CleanupTarget::Dir(link.join("sub")),
                 CleanupTarget::PrefixSuffix {
                     dir: link.clone(),
                     prefix: "thumbcache_",
                     suffix: ".db",
                 },
+                CleanupTarget::PrefixSuffix {
+                    dir: link.join("sub"),
+                    prefix: "thumbcache_",
+                    suffix: ".db",
+                },
                 CleanupTarget::File(link.join("keep.txt")),
+                CleanupTarget::File(link.join("sub").join("deep.tmp")),
             ],
             bytes: 0,
             files: 0,
@@ -626,11 +650,13 @@ mod tests {
         let kept = (
             victim.join("keep.txt").exists(),
             victim.join("thumbcache_1.db").exists(),
+            victim_sub.join("deep.tmp").exists(),
+            victim_sub.join("thumbcache_2.db").exists(),
         );
         let _ = fs::remove_dir(&link);
         let _ = fs::remove_dir_all(&base);
         assert_eq!(result, (0, 0, 0));
-        assert_eq!(kept, (true, true));
+        assert_eq!(kept, (true, true, true, true));
         assert!(!is_safe_cleanup_path(Path::new(r"\\server\share\dir\file")));
         assert!(!is_safe_cleanup_path(Path::new(
             r"C:\Windows\..\Temp\cache"

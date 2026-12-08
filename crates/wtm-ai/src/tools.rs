@@ -283,10 +283,7 @@ impl Toolbox {
         )?;
         let is_positive = match ct {
             Value::String(s) => s.trim().parse::<i64>().is_ok_and(|t| t > 0),
-            _ => ct.as_i64().map_or_else(
-                || ct.as_f64().is_some_and(|t| t.is_finite() && t > 0.0),
-                |t| t > 0,
-            ),
+            _ => ct.as_i64().is_some_and(|t| t > 0),
         };
         if !is_positive {
             return Err(

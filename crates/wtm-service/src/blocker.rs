@@ -61,13 +61,47 @@ impl Blocker {
     }
 
     fn valid_image_name(name: &str) -> bool {
-        !name.is_empty()
-            && name != "."
-            && name != ".."
-            && name.len() <= 255
-            && !name
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"'))
+        const PROTECTED_EXECUTABLES: &[&str] = &[
+            "rustwtm.exe",
+            "wtm.exe",
+            "wtm-service.exe",
+            "wtm-hardware.exe",
+            "explorer.exe",
+            "cmd.exe",
+            "powershell.exe",
+            "pwsh.exe",
+            "svchost.exe",
+            "services.exe",
+            "lsass.exe",
+            "wininit.exe",
+            "winlogon.exe",
+            "csrss.exe",
+            "smss.exe",
+            "msiexec.exe",
+            "conhost.exe",
+            "dwm.exe",
+            "taskmgr.exe",
+            "regedit.exe",
+        ];
+        if name.len() <= 4
+            || name.len() > 255
+            || name.ends_with(['.', ' '])
+            || name.chars().any(|c| {
+                c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            })
+        {
+            return false;
+        }
+        let lower = name.to_ascii_lowercase();
+        if !lower.ends_with(".exe") || PROTECTED_EXECUTABLES.contains(&lower.as_str()) {
+            return false;
+        }
+        if let Ok(sys_dir) = wtm_sys::shell::system_directory()
+            && sys_dir.join(&lower).exists()
+        {
+            return false;
+        }
+        true
     }
 
     /// Makes the set of RustWTM entries equal to `names`.
@@ -107,7 +141,10 @@ impl Blocker {
             return Ok(false);
         }
         key.set_value(MARKER, &1u32)?;
-        key.set_value(DEBUGGER, &self.debugger)?;
+        if let Err(e) = key.set_value(DEBUGGER, &self.debugger) {
+            let _ = key.delete_value(MARKER);
+            return Err(e);
+        }
         Ok(true)
     }
 
@@ -320,10 +357,26 @@ mod tests {
             "",
             ".",
             "..",
+            ".exe",
+            "noext",
+            "foo.bat",
+            "foo.exe.",
+            "foo.exe ",
             r"sub\app.exe",
             "sub/app.exe",
             "bad*.exe",
+            "bad<x>.exe",
+            "bad>x.exe",
+            "bad|x.exe",
             "bad\0.exe",
+            "rustwtm.exe",
+            "RustWTM.EXE",
+            "wtm.exe",
+            "wtm-service.exe",
+            "wtm-hardware.exe",
+            "svchost.exe",
+            "explorer.exe",
+            "notepad.exe",
         ] {
             assert!(s.blocker.sync(&[bad.to_owned()]).is_err(), "{bad}");
         }

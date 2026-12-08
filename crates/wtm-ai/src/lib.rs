@@ -25,7 +25,7 @@ pub use agent::{Limits, ToolCall};
 pub use config::{AiConfig, KeySource, ProviderKind, Wire};
 pub use prompt::Topic;
 pub use provider::{Answer, Client, Transport, WinHttp};
-pub use redact::Redactor;
+pub use redact::{Redactor, redact_secrets};
 pub use tools::{READ_ONLY_TOOLS, Toolbox};
 
 /// The most one tool result may add to the conversation.

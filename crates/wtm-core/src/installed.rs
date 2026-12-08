@@ -246,7 +246,9 @@ pub fn plan(app: &InstalledApp) -> Result<LaunchPlan, &'static str> {
         .iter()
         .any(|v| n.eq_ignore_ascii_case(v))
     }) || args.split_whitespace().any(|arg| {
-        let lower = arg.to_ascii_lowercase();
+        let lower = arg
+            .trim_matches(|c| matches!(c, '"' | '\''))
+            .to_ascii_lowercase();
         matches!(
             lower.as_str(),
             "/s" | "/silent"
@@ -304,23 +306,40 @@ fn uninstall_with(
     launch(&plan(&fresh).map_err(str::to_owned)?)
 }
 
+fn uninstall_with_policy(
+    app: &InstalledApp,
+    reread: impl FnOnce(&InstalledApp) -> Result<InstalledApp, String>,
+    running_elevated: bool,
+    admin_controlled: impl FnOnce(&std::path::Path) -> bool,
+    launch_desktop: impl FnOnce(&LaunchPlan) -> Result<(), String>,
+    launch_standard: impl FnOnce(&LaunchPlan) -> Result<(), String>,
+) -> Result<(), String> {
+    uninstall_with(app, reread, |p| {
+        let needs_deescalation = running_elevated
+            && (app.id.scope == Scope::User
+                || !admin_controlled(std::path::Path::new(&p.executable)));
+        if needs_deescalation {
+            launch_desktop(p)
+        } else {
+            launch_standard(p)
+        }
+    })
+}
+
 /// Starts the registered interactive uninstaller; success means started, not removed.
 pub fn uninstall(app: &InstalledApp) -> Result<(), String> {
-    uninstall_with(app, current, |p| {
-        let needs_deescalation = crate::launch::is_elevated()
-            && (app.id.scope == Scope::User
-                || wtm_sys::security::ensure_only_admins_control(std::path::Path::new(
-                    &p.executable,
-                ))
-                .is_err());
-        if needs_deescalation {
+    uninstall_with_policy(
+        app,
+        current,
+        crate::launch::is_elevated(),
+        |path| wtm_sys::security::ensure_only_admins_control(path).is_ok(),
+        |p| {
             wtm_sys::shell::launch_as_desktop_user(&p.executable, &p.arguments).map_err(|e| {
                 format!("Desktop shell is unavailable to run uninstaller with standard rights: {e}")
             })
-        } else {
-            wtm_sys::shell::launch(&p.executable, &p.arguments, false).map_err(|e| e.to_string())
-        }
-    })
+        },
+        |p| wtm_sys::shell::launch(&p.executable, &p.arguments, false).map_err(|e| e.to_string()),
+    )
 }
 
 #[cfg(test)]
@@ -408,6 +427,7 @@ mod tests {
         for command in [
             r#""C:\Windows\System32\cmd.exe" /c uninstall.cmd"#,
             r#""C:\Program Files\Example\uninstall.exe" /quiet"#,
+            r#""C:\Program Files\Example\uninstall.exe" "/quiet""#,
             r#""C:\Program Files\Example\uninstall.exe" /S"#,
             r#""C:\Program Files\Example\uninstall.exe" /silent=yes"#,
             r#""C:\Program Files\Example\uninstall.exe" /verysilent:1"#,
@@ -422,6 +442,48 @@ mod tests {
             a.uninstall = command.into();
             assert!(plan(&a).is_err());
         }
+
+        let policy_app = app();
+        let desktop_only = |_: &LaunchPlan| -> Result<(), String> { Ok(()) };
+        let denied = |_: &LaunchPlan| -> Result<(), String> { Err("desktop unavailable".into()) };
+        let standard = |_: &LaunchPlan| -> Result<(), String> { Ok(()) };
+        assert!(
+            uninstall_with_policy(
+                &policy_app,
+                |x| Ok(x.clone()),
+                true,
+                |_| true,
+                denied,
+                standard
+            )
+            .is_err(),
+            "Scope::User elevated must require desktop de-escalation"
+        );
+        let mut machine_app = policy_app;
+        machine_app.id.scope = Scope::Machine;
+        assert!(
+            uninstall_with_policy(
+                &machine_app,
+                |x| Ok(x.clone()),
+                true,
+                |_| false,
+                denied,
+                standard
+            )
+            .is_err(),
+            "untrusted Machine uninstaller must require desktop de-escalation"
+        );
+        assert!(
+            uninstall_with_policy(
+                &machine_app,
+                |x| Ok(x.clone()),
+                true,
+                |_| true,
+                desktop_only,
+                standard
+            )
+            .is_ok()
+        );
     }
     #[test]
     #[ignore = "read-only local installed application inventory; run explicitly"]
