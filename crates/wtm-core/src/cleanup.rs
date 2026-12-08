@@ -102,9 +102,9 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Root directories and very short paths are never cleaned.
+/// Root directories, UNC/device paths, traversal segments, and very short paths are never cleaned.
 pub fn is_safe_cleanup_path(path: &Path) -> bool {
-    path.is_absolute() && path.components().count() >= 4
+    wtm_sys::security::is_plain_local_disk_path(path) && path.components().count() >= 4
 }
 
 /// A target directory that is itself a link or junction is not followed.
@@ -151,6 +151,9 @@ fn process_file(
     delete: bool,
     stats: &mut WalkStats,
 ) {
+    if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return;
+    }
     if let Some(age) = min_age {
         let old_enough = md
             .modified()
@@ -206,19 +209,23 @@ fn run_category(cat: &CleanupCategory, delete: bool) -> WalkStats {
                 };
                 for entry in rd.flatten() {
                     let name = entry.file_name().to_string_lossy().to_lowercase();
+                    let entry_path = entry.path();
                     if name.starts_with(prefix)
                         && name.ends_with(suffix)
-                        && let Ok(md) = entry.metadata()
+                        && let Ok(md) = fs::symlink_metadata(&entry_path)
+                        && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
                         && md.is_file()
                     {
-                        process_file(&entry.path(), &md, cat.min_age, delete, &mut stats);
+                        process_file(&entry_path, &md, cat.min_age, delete, &mut stats);
                     }
                 }
             }
             CleanupTarget::File(file) => {
                 if let Ok(md) = fs::symlink_metadata(file)
+                    && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
                     && md.is_file()
                     && is_safe_cleanup_path(file)
+                    && file.parent().is_some_and(is_plain_dir)
                 {
                     process_file(file, &md, cat.min_age, delete, &mut stats);
                 }
@@ -607,6 +614,7 @@ mod tests {
                     prefix: "thumbcache_",
                     suffix: ".db",
                 },
+                CleanupTarget::File(link.join("keep.txt")),
             ],
             bytes: 0,
             files: 0,
@@ -623,5 +631,10 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         assert_eq!(result, (0, 0, 0));
         assert_eq!(kept, (true, true));
+        assert!(!is_safe_cleanup_path(Path::new(r"\\server\share\dir\file")));
+        assert!(!is_safe_cleanup_path(Path::new(
+            r"C:\Windows\..\Temp\cache"
+        )));
+        assert!(is_safe_cleanup_path(Path::new(r"C:\Users\me\Temp")));
     }
 }

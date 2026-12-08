@@ -25,6 +25,10 @@ impl Endpoint {
             .ok_or("Only local Windows Docker named-pipe contexts are supported")?;
         if suffix.is_empty()
             || suffix.len() > 128
+            || suffix == "."
+            || suffix == ".."
+            || suffix.ends_with('.')
+            || suffix.contains("..")
             || !suffix
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
@@ -776,6 +780,10 @@ mod tests {
             "npipe:////remote/pipe/docker",
             "npipe:////./pipe/bad/name",
             "npipe:////./pipe/",
+            "npipe:////./pipe/.",
+            "npipe:////./pipe/..",
+            "npipe:////./pipe/bad..name",
+            "npipe:////./pipe/trailing.",
         ] {
             assert!(Endpoint::from_host("test".into(), host).is_err());
         }

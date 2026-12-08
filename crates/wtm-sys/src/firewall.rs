@@ -22,8 +22,62 @@ use crate::Result;
 /// The rule group, as Windows' firewall settings show it.
 pub const GROUP: &str = "RustWTM";
 
+fn invalid_firewall_path() -> crate::Error {
+    windows::core::Error::new(
+        windows::Win32::Foundation::ERROR_INVALID_PARAMETER.to_hresult(),
+        "Invalid or protected program path for firewall rule",
+    )
+    .into()
+}
+
+/// Validates that `path` is a local plain `.exe` path and not a core Windows or RustWTM binary.
+pub fn validate_program_path(path: &str) -> Result<()> {
+    if path.is_empty()
+        || path
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return Err(invalid_firewall_path());
+    }
+    let p = std::path::Path::new(path);
+    if !crate::security::is_plain_local_disk_path(p)
+        || !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        return Err(invalid_firewall_path());
+    }
+    let norm = path.replace('/', "\\").to_lowercase();
+    if let Ok(sys) = crate::shell::system_directory() {
+        let sys_norm = sys.to_string_lossy().replace('/', "\\").to_lowercase();
+        let sys_prefix = format!("{}\\", sys_norm.trim_end_matches('\\'));
+        if norm.starts_with(&sys_prefix) {
+            return Err(invalid_firewall_path());
+        }
+        if let Some(win) = sys.parent() {
+            let explorer = format!(
+                "{}\\explorer.exe",
+                win.to_string_lossy()
+                    .replace('/', "\\")
+                    .to_lowercase()
+                    .trim_end_matches('\\')
+            );
+            if norm == explorer {
+                return Err(invalid_firewall_path());
+            }
+        }
+    }
+    if p.file_name().is_some_and(|n| {
+        n.eq_ignore_ascii_case("rustwtm.exe")
+            || n.eq_ignore_ascii_case("wtm.exe")
+            || n.eq_ignore_ascii_case("wtm-service.exe")
+    }) {
+        return Err(invalid_firewall_path());
+    }
+    Ok(())
+}
+
 /// Blocks the program at `path` in both directions.
 pub fn block(path: &str) -> Result<()> {
+    validate_program_path(path)?;
     let _com = ComScope::enter();
     let rules = firewall_rules()?;
     let existing = group_rules(&rules)?;
@@ -199,9 +253,10 @@ fn read_group_rule(rule: &INetFwRule) -> Option<GroupRule> {
 }
 
 /// Windows paths are case-insensitive, and the firewall may hand a path back
-/// with different casing than it was given.
+/// with different casing or slash style than it was given.
 fn same_program(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+    a.replace('/', "\\")
+        .eq_ignore_ascii_case(&b.replace('/', "\\"))
 }
 
 /// A rule name that says whose it is, which way it blocks and for what, so
@@ -236,7 +291,27 @@ mod tests {
     #[test]
     fn program_paths_compare_without_case() {
         assert!(same_program(r"C:\A\B.exe", r"c:\a\b.EXE"));
+        assert!(same_program("C:/A/B.exe", r"c:\a\b.exe"));
         assert!(!same_program(r"C:\A\B.exe", r"C:\A\C.exe"));
+    }
+
+    #[test]
+    fn validate_program_path_blocks_wildcards_traversal_and_protected_binaries() {
+        assert!(validate_program_path(r"C:\Tools\app.exe").is_ok());
+        for bad in [
+            "",
+            r"\\server\share\app.exe",
+            r"C:\Tools\..\evil.exe",
+            r"C:\Tools\app.dll",
+            r"C:\Tools\*.exe",
+            "C:\\Tools\\bad\n.exe",
+            r"C:\Windows\System32\svchost.exe",
+            r"C:\Windows\explorer.exe",
+            r"C:\Program Files\RustWTM\wtm-service.exe",
+            r"C:\Users\me\rustwtm.exe",
+        ] {
+            assert!(validate_program_path(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

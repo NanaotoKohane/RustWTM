@@ -463,10 +463,11 @@ pub fn scan_risks(processes: &[ProcessInfo]) -> Vec<RiskFinding> {
     }
 
     // 3b. Non-Microsoft scheduled tasks with suspicious or unsigned executables
-    if let Ok(out) = Command::new("schtasks")
-        .args(["/Query", "/FO", "CSV", "/NH", "/V"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
+    if let Ok(exe) = crate::system_executable("schtasks.exe")
+        && let Ok(out) = Command::new(exe)
+            .args(["/Query", "/FO", "CSV", "/NH", "/V"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
         && out.status.success()
     {
         let text = String::from_utf8_lossy(&out.stdout);
@@ -624,7 +625,7 @@ pub fn scan_risks(processes: &[ProcessInfo]) -> Vec<RiskFinding> {
 fn mpcmdrun_path() -> Option<PathBuf> {
     let pf = std::env::var("ProgramFiles").ok()?;
     let p = Path::new(&pf).join(r"Windows Defender\MpCmdRun.exe");
-    p.is_file().then_some(p)
+    (p.is_file() && wtm_sys::security::ensure_only_admins_control(&p).is_ok()).then_some(p)
 }
 
 /// Scans a single file with Microsoft Defender (`MpCmdRun.exe`).
@@ -711,11 +712,13 @@ pub fn remediate_finding(
                 }
             }
             RiskOrigin::ScheduledTask { path } => {
-                let ok = Command::new("schtasks")
-                    .args(["/Change", "/TN", path, "/Disable"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .status()
-                    .is_ok_and(|s| s.success());
+                let ok = crate::system_executable("schtasks.exe").is_ok_and(|exe| {
+                    Command::new(exe)
+                        .args(["/Change", "/TN", path, "/Disable"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .status()
+                        .is_ok_and(|s| s.success())
+                });
                 if ok {
                     actions.push(format!("task '{path}' disabled"));
                 }

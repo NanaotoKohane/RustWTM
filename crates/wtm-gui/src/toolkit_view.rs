@@ -621,8 +621,9 @@ impl View {
                                 && ui
                                     .button(crate::i18n::tr("Open quarantine folder"))
                                     .clicked()
+                                && let Ok(exe) = wtm_core::windows_executable("explorer.exe")
                             {
-                                let _ = std::process::Command::new("explorer").arg(&qdir).spawn();
+                                let _ = std::process::Command::new(exe).arg(&qdir).spawn();
                             }
                         }
                         if busy {

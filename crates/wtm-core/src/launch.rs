@@ -28,8 +28,8 @@ pub fn split_command(line: &str) -> Option<(String, String)> {
 
 /// Starts `line` like the Run dialog, optionally elevated (UAC prompt).
 /// Without "as administrator", a RustWTM that runs elevated still starts it
-/// with the user's standard rights, through the desktop's Explorer; only
-/// when no Explorer shows the desktop does it start with RustWTM's rights.
+/// with the user's standard rights, through the desktop's Explorer; if no
+/// Explorer shell is available, it refuses to fall back to elevated launch.
 pub fn run(line: &str, elevated: bool) -> Result<(), String> {
     run_with(line, elevated, is_elevated(), |file, args| {
         match wtm_sys::shell::launch_as_desktop_user(file, args) {
@@ -59,13 +59,14 @@ fn run_with(
 ) -> Result<(), String> {
     let (file, args) = split_command(line).ok_or("nothing to run")?;
     if through_desktop(elevated, running_elevated) {
-        match desktop(&file, &args) {
-            Desktop::Started => return Ok(()),
+        return match desktop(&file, &args) {
+            Desktop::Started => Ok(()),
             // Explorer may still start it: starting it here too could run it twice.
-            Desktop::NoAnswer => return Err("Windows Explorer did not answer; try again".into()),
-            // Start it with this program's rights instead.
-            Desktop::Unavailable => {}
-        }
+            Desktop::NoAnswer => Err("Windows Explorer did not answer; try again".into()),
+            Desktop::Unavailable => {
+                Err("Desktop shell is unavailable to start program with standard rights".into())
+            }
+        };
     }
     wtm_sys::shell::launch(&file, &args, elevated).map_err(|e| describe(&file, e.is_cancelled(), e))
 }
@@ -189,8 +190,8 @@ mod tests {
             run_with(MISSING, false, true, |_, _| Desktop::NoAnswer).unwrap_err(),
             "Windows Explorer did not answer; try again"
         );
-        // Without a desktop shell it falls back to starting it here.
-        cannot_start(run_with(MISSING, false, true, |_, _| Desktop::Unavailable).unwrap_err());
+        let unavailable = run_with(MISSING, false, true, |_, _| Desktop::Unavailable).unwrap_err();
+        assert!(unavailable.contains("Desktop shell"), "{unavailable}");
         assert_eq!(
             describe("x", true, "The operation was canceled by the user."),
             "cancelled at the administrator prompt"

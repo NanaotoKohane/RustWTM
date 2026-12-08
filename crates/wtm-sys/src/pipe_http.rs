@@ -79,6 +79,10 @@ pub fn get(pipe: &str, path: &str, timeout: Duration, limit: usize) -> io::Resul
         .ok_or_else(|| io::Error::other("Only local Docker pipes are supported"))?;
     if name.is_empty()
         || name.len() > 128
+        || name == "."
+        || name == ".."
+        || name.ends_with('.')
+        || name.contains("..")
         || !name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
@@ -212,6 +216,8 @@ mod tests {
             .is_err()
         );
         assert!(get(&pipe, "/version\r\nPOST /bad", Duration::from_secs(1), 100).is_err());
+        assert!(get(r"\\.\pipe\..", "/version", Duration::from_secs(1), 100).is_err());
+        assert!(get(r"\\.\pipe\bad.", "/version", Duration::from_secs(1), 100).is_err());
     }
     #[test]
     fn a_silent_pipe_times_out_without_leaving_pending_io() {

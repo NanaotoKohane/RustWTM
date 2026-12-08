@@ -3289,12 +3289,24 @@ pub fn reveal(path: &std::path::Path) -> io::Result<()> {
     open_location(&path.display().to_string())
 }
 
-/// Opens Explorer with `path` selected.
+fn build_explorer_select_arg(path: &str) -> io::Result<String> {
+    if path.chars().any(|c| matches!(c, '"' | '\0' | '\r' | '\n')) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid path characters for explorer selection",
+        ));
+    }
+    Ok(format!("/select,\"{path}\""))
+}
+
 fn open_location(path: &str) -> io::Result<()> {
     use std::os::windows::process::CommandExt;
+    let raw = build_explorer_select_arg(path)?;
+    let exe = wtm_core::windows_executable("explorer.exe")
+        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
     // Explorer parses its own command line and needs the path quoted.
-    std::process::Command::new("explorer.exe")
-        .raw_arg(format!("/select,\"{path}\""))
+    std::process::Command::new(exe)
+        .raw_arg(raw)
         .spawn()
         .map(drop)
 }
@@ -3379,6 +3391,23 @@ mod tests {
         );
         std::thread::sleep(Duration::from_millis(200));
         g
+    }
+
+    #[test]
+    fn build_explorer_select_arg_rejects_quotes_and_control_chars() {
+        assert_eq!(
+            build_explorer_select_arg(r"C:\Program Files\App\app.exe").unwrap(),
+            r#"/select,"C:\Program Files\App\app.exe""#
+        );
+        for bad in [
+            "C:\\evil\" /root,C:\\bad.exe",
+            "C:\\evil\0.exe",
+            "C:\\evil\r.exe",
+            "C:\\evil\n.exe",
+        ] {
+            let err = build_explorer_select_arg(bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
     }
 
     #[test]

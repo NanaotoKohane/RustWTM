@@ -224,7 +224,7 @@ pub fn plan(app: &InstalledApp) -> Result<LaunchPlan, &'static str> {
         (file, args)
     };
     let path = std::path::Path::new(file);
-    if !path.is_absolute()
+    if !wtm_sys::security::is_plain_local_disk_path(path)
         || !path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
@@ -246,19 +246,31 @@ pub fn plan(app: &InstalledApp) -> Result<LaunchPlan, &'static str> {
         .iter()
         .any(|v| n.eq_ignore_ascii_case(v))
     }) || args.split_whitespace().any(|arg| {
-        [
-            "/s",
-            "/silent",
-            "/verysilent",
-            "/quiet",
-            "/qn",
-            "/q",
-            "/passive",
-            "--silent",
-            "--quiet",
+        let lower = arg.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "/s" | "/silent"
+                | "/verysilent"
+                | "/quiet"
+                | "/qn"
+                | "/qb"
+                | "/q"
+                | "/q!"
+                | "/passive"
+                | "--silent"
+                | "--quiet"
+        ) || [
+            "/silent=",
+            "/silent:",
+            "/verysilent=",
+            "/verysilent:",
+            "/quiet=",
+            "/quiet:",
+            "--silent=",
+            "--quiet=",
         ]
         .iter()
-        .any(|flag| arg.eq_ignore_ascii_case(flag))
+        .any(|prefix| lower.starts_with(prefix))
     }) {
         return Err("The registered uninstaller needs Windows Apps settings.");
     }
@@ -295,7 +307,19 @@ fn uninstall_with(
 /// Starts the registered interactive uninstaller; success means started, not removed.
 pub fn uninstall(app: &InstalledApp) -> Result<(), String> {
     uninstall_with(app, current, |p| {
-        wtm_sys::shell::launch(&p.executable, &p.arguments, false).map_err(|e| e.to_string())
+        let needs_deescalation = crate::launch::is_elevated()
+            && (app.id.scope == Scope::User
+                || wtm_sys::security::ensure_only_admins_control(std::path::Path::new(
+                    &p.executable,
+                ))
+                .is_err());
+        if needs_deescalation {
+            wtm_sys::shell::launch_as_desktop_user(&p.executable, &p.arguments).map_err(|e| {
+                format!("Desktop shell is unavailable to run uninstaller with standard rights: {e}")
+            })
+        } else {
+            wtm_sys::shell::launch(&p.executable, &p.arguments, false).map_err(|e| e.to_string())
+        }
     })
 }
 
@@ -385,6 +409,14 @@ mod tests {
             r#""C:\Windows\System32\cmd.exe" /c uninstall.cmd"#,
             r#""C:\Program Files\Example\uninstall.exe" /quiet"#,
             r#""C:\Program Files\Example\uninstall.exe" /S"#,
+            r#""C:\Program Files\Example\uninstall.exe" /silent=yes"#,
+            r#""C:\Program Files\Example\uninstall.exe" /verysilent:1"#,
+            r#""C:\Program Files\Example\uninstall.exe" /quiet=1"#,
+            r#""C:\Program Files\Example\uninstall.exe" --silent=true"#,
+            r#""C:\Program Files\Example\uninstall.exe" /qb"#,
+            r#""C:\Program Files\Example\uninstall.exe" /q!"#,
+            r#""\\evil\share\uninstall.exe""#,
+            r#""C:\Program Files\..\Evil\uninstall.exe""#,
             r#""C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -File remove.ps1"#,
         ] {
             a.uninstall = command.into();

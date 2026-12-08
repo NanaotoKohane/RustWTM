@@ -50,23 +50,26 @@ def strings(value):
 def main():
     try:
         payload = json.load(sys.stdin)
-    except ValueError:
-        return 0
-    for text in strings(payload.get("tool_input", {})):
-        for pattern, what in PATTERNS:
-            m = re.search(pattern, text, re.IGNORECASE)
-            if m:
-                snippet = " ".join(m.group(0).split())[:120]
-                print(
-                    f"Blocked: {what} ({snippet!r}). Code like this crashed "
-                    "Windows three times on this machine. Prove failure paths "
-                    "through a seam (a spawn/alloc function passed in, as "
-                    "run_client in crates/wtm-service/src/ipc_server.rs does); "
-                    "see CLAUDE.md. If real exhaustion is unavoidable, ask the "
-                    "user: it may only run in a VM.",
-                    file=sys.stderr,
-                )
-                return 2
+    except ValueError as exc:
+        print(f"Blocked: invalid hook payload JSON ({exc}).", file=sys.stderr)
+        return 2
+    for raw_text in strings(payload.get("tool_input", {})):
+        normalized = re.sub(r"(?<=[0-9a-fA-F])_(?=[0-9a-fA-F])", "", raw_text)
+        for text in (raw_text, normalized):
+            for pattern, what in PATTERNS:
+                m = re.search(pattern, text, re.IGNORECASE)
+                if m:
+                    snippet = " ".join(m.group(0).split())[:120]
+                    print(
+                        f"Blocked: {what} ({snippet!r}). Code like this crashed "
+                        "Windows three times on this machine. Prove failure paths "
+                        "through a seam (a spawn/alloc function passed in, as "
+                        "run_client in crates/wtm-service/src/ipc_server.rs does); "
+                        "see CLAUDE.md. If real exhaustion is unavoidable, ask the "
+                        "user: it may only run in a VM.",
+                        file=sys.stderr,
+                    )
+                    return 2
     return 0
 
 

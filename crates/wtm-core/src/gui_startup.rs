@@ -92,15 +92,8 @@ fn check_program(exe: &Path) -> Result<(), String> {
 }
 
 fn run(script: &str) -> Result<(), String> {
-    let exe = wtm_sys::shell::system_directory()
-        .map_err(|e| e.to_string())?
-        .join("WindowsPowerShell/v1.0/powershell.exe");
-    if !wtm_sys::security::only_admins_control(&exe).map_err(|e| e.to_string())? {
-        return Err(format!(
-            "Untrusted Windows PowerShell path\n{}",
-            wtm_sys::security::control_refusal(&exe)
-        ));
-    }
+    let exe = crate::system_powershell()?;
+    let pinned = format!("{}{script}", crate::PINNED_PS_MODULE_PATH);
     let mut child = Command::new(exe)
         .args([
             "-NoProfile",
@@ -108,7 +101,7 @@ fn run(script: &str) -> Result<(), String> {
             "-OutputFormat",
             "Text",
             "-EncodedCommand",
-            &crate::update::encode_command(script),
+            &crate::update::encode_command(&pinned),
         ])
         .creation_flags(0x0800_0000)
         .stdin(Stdio::null())

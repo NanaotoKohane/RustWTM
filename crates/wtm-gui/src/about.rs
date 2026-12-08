@@ -195,7 +195,7 @@ pub fn about(
                         wtm_core::project::HOMEPAGE,
                     );
                     ui.label("·");
-                    ui.hyperlink_to(RichText::new("github.com/rustwtm/rustwtm").size(16.0), REPO);
+                    ui.hyperlink_to(RichText::new("github.com/NanaotoKohane/RustWTM").size(16.0), REPO);
                     ui.label("·");
                     ui.hyperlink_to(
                         RichText::new("oxog.net").size(16.0),
@@ -325,7 +325,10 @@ mod tests {
                 .is_some()
         );
         assert!(h.query_by_label("rustwtm.com").is_some());
-        assert!(h.query_by_label("github.com/rustwtm/rustwtm").is_some());
+        assert!(
+            h.query_by_label("github.com/NanaotoKohane/RustWTM")
+                .is_some()
+        );
         assert!(h.query_by_label("oxog.net").is_some());
         assert!(h.query_by_label_contains("Ersin").is_none());
         assert!(

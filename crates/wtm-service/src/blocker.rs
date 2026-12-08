@@ -60,8 +60,24 @@ impl Blocker {
             .collect()
     }
 
+    fn valid_image_name(name: &str) -> bool {
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && name.len() <= 255
+            && !name
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"'))
+    }
+
     /// Makes the set of RustWTM entries equal to `names`.
     pub fn sync(&self, names: &[String]) -> io::Result<SyncReport> {
+        if names.iter().any(|n| !Self::valid_image_name(n)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid executable image name for blocker",
+            ));
+        }
         let wanted: BTreeSet<String> = names.iter().map(|n| n.to_lowercase()).collect();
         let current = self.blocked();
         let mut report = SyncReport::default();
@@ -79,14 +95,19 @@ impl Blocker {
         Ok(report)
     }
 
-    /// Returns false when another program owns the entry's debugger.
     fn add(&self, name: &str) -> io::Result<bool> {
+        if !Self::valid_image_name(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid executable image name for blocker",
+            ));
+        }
         let (key, _) = self.root.create_subkey(name)?;
-        if key.get_value::<String, _>(DEBUGGER).is_ok() {
+        if key.get_raw_value(DEBUGGER).is_ok() || key.get_raw_value("UseFilter").is_ok() {
             return Ok(false);
         }
-        key.set_value(DEBUGGER, &self.debugger)?;
         key.set_value(MARKER, &1u32)?;
+        key.set_value(DEBUGGER, &self.debugger)?;
         Ok(true)
     }
 
@@ -295,6 +316,26 @@ mod tests {
         // Registry key names are limited to 255 characters.
         let too_long = format!("{}.exe", "x".repeat(300));
         assert!(s.blocker.sync(&[too_long]).is_err());
+        for bad in [
+            "",
+            ".",
+            "..",
+            r"sub\app.exe",
+            "sub/app.exe",
+            "bad*.exe",
+            "bad\0.exe",
+        ] {
+            assert!(s.blocker.sync(&[bad.to_owned()]).is_err(), "{bad}");
+        }
+        let (filtered, _) = s.blocker.root.create_subkey("filtered.exe").unwrap();
+        filtered.set_value("UseFilter", &1u32).unwrap();
+        let (raw_dbg, _) = s.blocker.root.create_subkey("dword.exe").unwrap();
+        raw_dbg.set_value(DEBUGGER, &1u32).unwrap();
+        let report = s
+            .blocker
+            .sync(&names(&["filtered.exe", "dword.exe"]))
+            .unwrap();
+        assert_eq!(report.conflicts, ["dword.exe", "filtered.exe"]);
     }
 
     /// Writes the real IFEO key, so it only runs where RUSTWTM_SCM_TESTS is

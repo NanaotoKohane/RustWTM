@@ -62,12 +62,10 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Vec<Item>, String> {
 fn collect() -> Inventory {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
-    let exe = wtm_sys::shell::system_directory()
-        .map_err(|e| e.to_string())?
-        .join("WindowsPowerShell/v1.0/powershell.exe");
-    wtm_sys::security::only_admins_control(&exe).map_err(|e| e.to_string())?;
+    let exe = wtm_core::system_powershell()?;
+    let script = format!("{}{SCRIPT}", wtm_core::PINNED_PS_MODULE_PATH);
     let mut child = Command::new(exe)
-        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .creation_flags(0x08000000)
         .stdin(Stdio::null())
         .stderr(Stdio::null())

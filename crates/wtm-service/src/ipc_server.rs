@@ -2,7 +2,7 @@
 //! forwards control requests (admin only) to the engine thread.
 
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::thread::JoinHandle;
@@ -13,9 +13,11 @@ use serde::{Serialize, Serializer};
 use tracing::{debug, warn};
 use wtm_core::Snapshot;
 use wtm_core::control::{self, ProcessRef};
+#[cfg(test)]
+use wtm_ipc::read_frame;
 use wtm_ipc::{
-    Command, Outcome, PIPE_SDDL, PROTOCOL_VERSION, Request, Response, Status, read_frame,
-    write_frame,
+    Command, MAX_REQUEST_FRAME, Outcome, PIPE_SDDL, PROTOCOL_VERSION, Request, Response, Status,
+    read_frame_limited, write_frame,
 };
 use wtm_sys::pipe::{PipeConnection, PipeListener};
 
@@ -60,7 +62,7 @@ impl DiskTrace {
     }
 }
 
-/// Keeps the rows of processes in `session`; none when it is unknown.
+#[cfg(test)]
 fn keep_session(
     files: &mut Vec<wtm_core::FileIo>,
     procs: &[wtm_core::ProcessInfo],
@@ -77,9 +79,20 @@ fn keep_session(
 /// Prefix of the per-file disk trace session.
 pub const DISK_TRACE: &str = "RustWTM-Disk";
 
-/// File paths reveal what other users work on, so a client without
-/// administrator rights sees only the processes of its own session.
-fn disk_activity(shared: &Shared, admin: bool, client_session: wtm_sys::Result<u32>) -> Response {
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_temp_path(path: &std::path::Path) -> std::path::PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    path.with_file_name(format!("{name}.{}.{seq}.tmp", std::process::id()))
+}
+
+/// File paths reveal what other users work on and ETW consumes global kernel session slots,
+/// so a client must hold administrator rights to inspect disk activity.
+fn disk_activity(shared: &Shared) -> Response {
     let mut trace = shared
         .disk_trace
         .lock()
@@ -99,13 +112,7 @@ fn disk_activity(shared: &Shared, admin: bool, client_session: wtm_sys::Result<u
     let t = trace.as_mut().expect("started above");
     let seconds = t.taken.elapsed().as_secs_f64();
     t.taken = std::time::Instant::now();
-    let mut files = t.tracer.take();
-    drop(trace);
-    if !admin {
-        let snap = read_lock(&shared.snapshot);
-        let procs = snap.as_deref().map_or(&[][..], |s| &s.processes[..]);
-        keep_session(&mut files, procs, client_session.ok());
-    }
+    let files = t.tracer.take();
     Response::DiskActivity { files, seconds }
 }
 
@@ -277,7 +284,7 @@ fn send_locked<T: Serialize>(
 }
 
 fn serve(mut conn: PipeConnection, shared: &Shared, engine: &Sender<EngineMsg>) -> io::Result<()> {
-    let Request::Hello { version } = read_frame(&mut conn)? else {
+    let Request::Hello { version } = read_frame_limited(&mut conn, MAX_REQUEST_FRAME)? else {
         return write_frame(&mut conn, &Response::Error("expected Hello".into()));
     };
     let admin = conn.client_is_admin().unwrap_or(false);
@@ -293,7 +300,7 @@ fn serve(mut conn: PipeConnection, shared: &Shared, engine: &Sender<EngineMsg>) 
     }
 
     loop {
-        let request: Request = match read_frame(&mut conn) {
+        let request: Request = match read_frame_limited(&mut conn, MAX_REQUEST_FRAME) {
             Ok(r) => r,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(e),
@@ -408,9 +415,18 @@ fn serve(mut conn: PipeConnection, shared: &Shared, engine: &Sender<EngineMsg>) 
                 }
             }
             Request::GetConfig => get_config(shared),
-            Request::Foreground { pid, fullscreen } => {
-                foreground(shared, engine, pid, fullscreen, conn.client_session_id())
-            }
+            Request::Foreground { pid, fullscreen } => foreground(
+                shared,
+                engine,
+                pid,
+                fullscreen,
+                ForegroundAuth {
+                    admin,
+                    session: conn.client_session_id(),
+                    client_sid: || conn.client_user_sid(),
+                    target_sid: wtm_sys::security::process_user_sid,
+                },
+            ),
             Request::SetConfig { .. } if !admin => {
                 Response::Error("administrator rights required (run the client elevated)".into())
             }
@@ -441,7 +457,10 @@ fn serve(mut conn: PipeConnection, shared: &Shared, engine: &Sender<EngineMsg>) 
                 Ok(text) => Response::Text(text),
                 Err(e) => Response::Error(e),
             },
-            Request::DiskActivity => disk_activity(shared, admin, conn.client_session_id()),
+            Request::DiskActivity if !admin => {
+                Response::Error("administrator rights required (run the client elevated)".into())
+            }
+            Request::DiskActivity => disk_activity(shared),
             Request::FirewallBlocked => match wtm_core::firewall::blocked() {
                 Ok(list) => Response::Blocked(list),
                 Err(e) => Response::Error(e.to_string()),
@@ -540,29 +559,45 @@ fn forward_control(
     }
 }
 
-/// Forwards a foreground report if `pid` runs in the client's session, so a
-/// client cannot shield processes of other users.
-fn foreground(
+struct ForegroundAuth<F, G> {
+    admin: bool,
+    session: wtm_sys::Result<u32>,
+    client_sid: F,
+    target_sid: G,
+}
+
+fn foreground<F, G>(
     shared: &Shared,
     engine: &Sender<EngineMsg>,
     pid: u32,
     fullscreen: bool,
-    client_session: wtm_sys::Result<u32>,
-) -> Response {
+    caller: ForegroundAuth<F, G>,
+) -> Response
+where
+    F: FnOnce() -> wtm_sys::Result<String>,
+    G: FnOnce(u32) -> wtm_sys::Result<String>,
+{
     let session = read_lock(&shared.snapshot).and_then(|s| {
         s.processes
             .iter()
             .find(|p| p.pid == pid)
             .map(|p| p.session_id)
     });
-    match (session, client_session) {
-        (Some(s), Ok(c)) if s == c => {
-            let _ = engine.send(EngineMsg::Foreground(pid, fullscreen));
-            Response::Done
+    let Some(proc_session) = session else {
+        return Response::Error(format!("process {pid} not found"));
+    };
+    if !caller.admin {
+        match caller.session {
+            Ok(c) if c == proc_session => {}
+            _ => return Response::Error("not a process of your session".into()),
         }
-        (None, _) => Response::Error(format!("process {pid} not found")),
-        _ => Response::Error("not a process of your session".into()),
+        match ((caller.client_sid)(), (caller.target_sid)(pid)) {
+            (Ok(client), Ok(target)) if client == target => {}
+            _ => return Response::Error("not a process of your account".into()),
+        }
     }
+    let _ = engine.send(EngineMsg::Foreground(pid, fullscreen));
+    Response::Done
 }
 
 fn config_path(shared: &Shared) -> Option<std::path::PathBuf> {
@@ -593,7 +628,7 @@ fn set_config(shared: &Shared, toml: &str) -> Response {
     let Some(path) = config_path(shared) else {
         return Response::Error("configuration is not available yet".into());
     };
-    let tmp = path.with_extension("toml.new");
+    let tmp = unique_temp_path(&path);
     let written = std::fs::write(&tmp, toml).and_then(|()| std::fs::rename(&tmp, &path));
     match written {
         Ok(()) => {
@@ -626,7 +661,7 @@ fn set_telegram(shared: &Shared, cfg: &wtm_policy::TelegramConfig) -> Response {
     let Some(path) = telegram_path(shared) else {
         return Response::Error("configuration is not available yet".into());
     };
-    let tmp = path.with_extension("toml.new");
+    let tmp = unique_temp_path(&path);
     // Private from its creation: the token is never readable by others.
     let written = wtm_sys::security::create_private(&tmp, wtm_policy::TELEGRAM_SDDL)
         .map_err(|e| io::Error::other(e.to_string()))
@@ -1116,25 +1151,107 @@ mod tests {
             .clone();
         *shared.snapshot.write().unwrap() = Some(Arc::new(snap));
         let (tx, rx) = mpsc::channel();
+        let sid_ok = || Ok("S-1-5-21-1-1001".to_owned());
         assert!(matches!(
-            foreground(&shared, &tx, me.pid, true, Ok(me.session_id)),
+            foreground(
+                &shared,
+                &tx,
+                me.pid,
+                true,
+                ForegroundAuth {
+                    admin: false,
+                    session: Ok(me.session_id),
+                    client_sid: sid_ok,
+                    target_sid: |_| sid_ok(),
+                },
+            ),
             Response::Done
         ));
         assert!(matches!(rx.try_recv(), Ok(EngineMsg::Foreground(pid, true)) if pid == me.pid));
+        assert_eq!(
+            error(foreground(
+                &shared,
+                &tx,
+                me.pid,
+                false,
+                ForegroundAuth {
+                    admin: false,
+                    session: Ok(me.session_id),
+                    client_sid: sid_ok,
+                    target_sid: |_| Ok("S-1-5-21-1-1002".to_owned()),
+                },
+            )),
+            "not a process of your account"
+        );
         let other = error(foreground(
             &shared,
             &tx,
             me.pid,
             false,
-            Ok(me.session_id + 1),
+            ForegroundAuth {
+                admin: false,
+                session: Ok(me.session_id + 1),
+                client_sid: sid_ok,
+                target_sid: |_| sid_ok(),
+            },
         ));
         assert_eq!(other, "not a process of your session");
+        assert!(matches!(
+            foreground(
+                &shared,
+                &tx,
+                me.pid,
+                false,
+                ForegroundAuth {
+                    admin: true,
+                    session: Ok(me.session_id + 1),
+                    client_sid: || Err(wtm_sys::Error::Nt {
+                        call: "x",
+                        status: 1,
+                    }),
+                    target_sid: |_| Err(wtm_sys::Error::Nt {
+                        call: "y",
+                        status: 1,
+                    }),
+                },
+            ),
+            Response::Done
+        ));
+        assert!(rx.try_recv().is_ok());
         let failed = wtm_sys::Error::Nt {
             call: "x",
             status: 1,
         };
-        assert!(error(foreground(&shared, &tx, me.pid, false, Err(failed))).contains("session"));
-        assert!(error(foreground(&shared, &tx, 0xFFFF_FFF0, false, Ok(0))).contains("not found"));
+        assert!(
+            error(foreground(
+                &shared,
+                &tx,
+                me.pid,
+                false,
+                ForegroundAuth {
+                    admin: false,
+                    session: Err(failed),
+                    client_sid: sid_ok,
+                    target_sid: |_| sid_ok(),
+                },
+            ))
+            .contains("session")
+        );
+        assert!(
+            error(foreground(
+                &shared,
+                &tx,
+                0xFFFF_FFF0,
+                false,
+                ForegroundAuth {
+                    admin: false,
+                    session: Ok(0),
+                    client_sid: sid_ok,
+                    target_sid: |_| sid_ok(),
+                },
+            ))
+            .contains("not found")
+        );
         assert!(rx.try_recv().is_err(), "rejected reports are not forwarded");
     }
 

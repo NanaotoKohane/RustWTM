@@ -7,7 +7,8 @@ use core::ffi::c_void;
 
 use windows::Win32::Networking::WinHttp::{
     URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_INTERNET_SCHEME_HTTP, WINHTTP_INTERNET_SCHEME_HTTPS, WINHTTP_OPEN_REQUEST_FLAGS,
+    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
     WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
     WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
@@ -17,9 +18,6 @@ use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHas
 use windows::core::PCWSTR;
 
 use crate::{Error, Result};
-
-/// `INTERNET_SCHEME_HTTPS`.
-const SCHEME_HTTPS: i32 = 2;
 
 struct Handle(*mut c_void);
 
@@ -130,11 +128,18 @@ pub fn call(
     )
 }
 
-/// A header line break would let a value start a header of its own.
 fn header_ok(name: &str, value: &str) -> bool {
     !name.is_empty()
         && name.bytes().all(|b| b.is_ascii_graphic() && b != b':')
-        && !value.contains(['\r', '\n'])
+        && !value.chars().any(char::is_control)
+}
+
+fn invalid_param(msg: impl Into<String>) -> Error {
+    windows::core::Error::new(
+        windows::Win32::Foundation::ERROR_INVALID_PARAMETER.to_hresult(),
+        msg.into(),
+    )
+    .into()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -148,12 +153,25 @@ fn request(
     limit: Limit,
     follow_redirects: bool,
 ) -> Result<(u16, Vec<u8>)> {
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(invalid_param("HTTP method is not valid"));
+    }
+    if url.is_empty() || url.chars().any(char::is_control) {
+        return Err(invalid_param("URL is not valid"));
+    }
+    if user_agent.chars().any(char::is_control) {
+        return Err(invalid_param("User-Agent is not valid"));
+    }
+    if let Some((ct, payload)) = body {
+        if !header_ok("Content-Type", ct) {
+            return Err(invalid_param("Content-Type is not valid"));
+        }
+        if u32::try_from(payload.len()).is_err() {
+            return Err(invalid_param("request body exceeds 4 GiB"));
+        }
+    }
     if let Some((name, _)) = extra_headers.iter().find(|(n, v)| !header_ok(n, v)) {
-        return Err(windows::core::Error::new(
-            windows::Win32::Foundation::ERROR_INVALID_PARAMETER.to_hresult(),
-            format!("header {name:?} is not valid"),
-        )
-        .into());
+        return Err(invalid_param(format!("header {name:?} is not valid")));
     }
     let deadline = std::time::Instant::now() + limit.time;
     let url_w: Vec<u16> = url.encode_utf16().collect();
@@ -167,6 +185,12 @@ fn request(
     };
     // SAFETY: `parts` is initialised; the results point into `url_w`.
     unsafe { WinHttpCrackUrl(&url_w, 0, &mut parts)? };
+    if (parts.nScheme != WINHTTP_INTERNET_SCHEME_HTTP
+        && parts.nScheme != WINHTTP_INTERNET_SCHEME_HTTPS)
+        || parts.dwHostNameLength == 0
+    {
+        return Err(invalid_param("only http:// and https:// URLs are allowed"));
+    }
     let slice = |ptr: *mut u16, len: u32| -> Vec<u16> {
         if ptr.is_null() {
             return Vec::new();
@@ -191,7 +215,7 @@ fn request(
     }
     let headers: Vec<u16> = header_text.encode_utf16().collect();
     let payload = body.map_or(&[][..], |(_, b)| b);
-    let flags = if parts.nScheme.0 == SCHEME_HTTPS {
+    let flags = if parts.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS {
         WINHTTP_FLAG_SECURE
     } else {
         WINHTTP_OPEN_REQUEST_FLAGS(0)
@@ -223,20 +247,24 @@ fn request(
             std::ptr::null(),
             flags,
         ))?;
-        if !follow_redirects {
-            let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
-            WinHttpSetOption(
-                Some(request.0),
-                WINHTTP_OPTION_REDIRECT_POLICY,
-                Some(&never),
-            )?;
-        }
+        let policy = if follow_redirects {
+            WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+        } else {
+            WINHTTP_OPTION_REDIRECT_POLICY_NEVER
+        };
+        WinHttpSetOption(
+            Some(request.0),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&policy.to_ne_bytes()),
+        )?;
+        let payload_len = u32::try_from(payload.len())
+            .map_err(|_| invalid_param("request body exceeds 4 GiB"))?;
         WinHttpSendRequest(
             request.0,
             (!headers.is_empty()).then_some(headers.as_slice()),
             (!payload.is_empty()).then_some(payload.as_ptr().cast()),
-            payload.len() as u32,
-            payload.len() as u32,
+            payload_len,
+            payload_len,
             0,
         )?;
         WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
@@ -496,6 +524,20 @@ Content-Length: 100
     #[test]
     fn bad_urls_and_unreachable_hosts_fail() {
         assert!(get("not a url", "wtm-test").is_err());
+        assert!(get("ftp://127.0.0.1/file", "wtm-test").is_err());
+        assert!(get("https://127.0.0.1/\r\n", "wtm-test").is_err());
+        assert!(get("https://127.0.0.1/\0", "wtm-test").is_err());
+        assert!(
+            post(
+                "http://127.0.0.1:1/",
+                "text/plain\r\nX-Evil: 1",
+                b"x",
+                "wtm-test",
+                500
+            )
+            .is_err()
+        );
+        assert!(call("GET\r\n", "http://127.0.0.1:1/", &[], None, "wtm-test", 500).is_err());
         // Nothing listens on port 1.
         assert!(get("http://127.0.0.1:1/", "wtm-test").is_err());
     }

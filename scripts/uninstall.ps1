@@ -143,7 +143,7 @@ function Invoke-UninstallCopy([string]$Self, [string]$Dir, [switch]$RemoveData) 
         $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $copy, '-InstallDir', $Dir)
         if ($RemoveData) { $arguments += '-RemoveData' }
         $PSNativeCommandUseErrorActionPreference = $false
-        & powershell.exe @arguments | Out-Host
+        & (Join-Path $PSHOME 'powershell.exe') @arguments | Out-Host
         return $LASTEXITCODE
     } finally {
         $env:RUSTWTM_UNINSTALL_COPY = $oldMarker

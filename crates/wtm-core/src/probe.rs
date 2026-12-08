@@ -1,10 +1,45 @@
 //! Bounded, non-interactive system queries. Scripts are compiled-in, never user code.
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
+
+/// PowerShell statement (semicolon- and newline-terminated) prepended to
+/// `-Command` scripts to lock `$env:PSModulePath` to system module roots.
+pub const PINNED_PS_MODULE_PATH: &str = "$env:PSModulePath = (Join-Path $PSHOME 'Modules') + ';' + (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'WindowsPowerShell/Modules');\n";
+
+fn verified_system_binary(base: &Path, relative: &str) -> Result<PathBuf, String> {
+    let rel = Path::new(relative);
+    if relative.is_empty() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(format!("Unsafe relative executable path: {relative}"));
+    }
+    let exe = base.join(rel);
+    wtm_sys::security::ensure_only_admins_control(&exe).map_err(|e| e.to_string())?;
+    Ok(exe)
+}
+
+/// Resolves an executable relative to `System32` after verifying its ACLs.
+pub fn system_executable(relative: &str) -> Result<PathBuf, String> {
+    let system = wtm_sys::shell::system_directory().map_err(|e| e.to_string())?;
+    verified_system_binary(&system, relative)
+}
+
+/// Resolves an executable relative to the Windows root directory after verifying its ACLs.
+pub fn windows_executable(relative: &str) -> Result<PathBuf, String> {
+    let system = wtm_sys::shell::system_directory().map_err(|e| e.to_string())?;
+    let windows = system
+        .parent()
+        .ok_or_else(|| "Windows directory is unavailable".to_string())?;
+    verified_system_binary(windows, relative)
+}
+
+/// Resolves Windows PowerShell (`System32\WindowsPowerShell\v1.0\powershell.exe`) after verifying its ACLs.
+pub fn system_powershell() -> Result<PathBuf, String> {
+    system_executable("WindowsPowerShell/v1.0/powershell.exe")
+}
 
 const MAX_REPLY: usize = 1024 * 1024;
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -35,12 +70,9 @@ pub(crate) fn json(
         })
         .map_err(|_| "Another system query is busy; retry shortly".to_owned())?;
     let _slot = Slot;
-    let exe = wtm_sys::shell::system_directory()
-        .map_err(|e| e.to_string())?
-        .join("WindowsPowerShell/v1.0/powershell.exe");
-    wtm_sys::security::only_admins_control(&exe).map_err(|e| e.to_string())?;
+    let exe = system_powershell()?;
     let script = format!(
-        "[Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false);\n$env:PSModulePath = (Join-Path $PSHOME 'Modules') + ';' + (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'WindowsPowerShell/Modules');\n{script}"
+        "[Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false);\n{PINNED_PS_MODULE_PATH}{script}"
     );
     let mut child = Command::new(exe)
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
@@ -164,5 +196,15 @@ mod tests {
             .unwrap_err()
             .contains("input exceeds")
         );
+    }
+
+    #[test]
+    fn system_helpers_resolve_trusted_binaries_and_reject_traversal() {
+        let ps = system_powershell().unwrap();
+        assert!(ps.is_file());
+        assert!(windows_executable("explorer.exe").unwrap().is_file());
+        assert!(system_executable("").is_err());
+        assert!(system_executable("..\\explorer.exe").is_err());
+        assert!(system_executable("C:\\Windows\\System32\\cmd.exe").is_err());
     }
 }

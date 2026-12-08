@@ -182,13 +182,18 @@ impl PipeConnection {
     ///
     /// The client must have sent data before impersonation is possible.
     pub fn as_client<T>(&self, f: impl FnOnce() -> T) -> Result<T> {
+        struct ImpersonationGuard;
+        impl Drop for ImpersonationGuard {
+            fn drop(&mut self) {
+                // SAFETY: undoes `ImpersonateNamedPipeClient`. Continuing with the
+                // client's token would be a privilege bug, so failure is fatal.
+                unsafe { RevertToSelf() }.expect("RevertToSelf failed");
+            }
+        }
         // SAFETY: valid, connected pipe handle.
         unsafe { ImpersonateNamedPipeClient(raw(&self.file))? };
-        let out = f();
-        // SAFETY: undoes the impersonation above. Continuing with the
-        // client's token would be a privilege bug, so failure is fatal.
-        unsafe { RevertToSelf() }.expect("RevertToSelf failed");
-        Ok(out)
+        let _guard = ImpersonationGuard;
+        Ok(f())
     }
 
     /// The SID of the client's account, from its token while impersonating

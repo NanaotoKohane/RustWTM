@@ -1286,5 +1286,17 @@ mod tests {
             vec!["tool.exe"],
         );
         assert!(!t.contains("Corp") && !t.contains("Acme"), "{t}");
+        let secret_log = bundle_of_events(
+            &[event(
+                EventLevel::Warn,
+                None,
+                "C:/Users/Alice/tool.exe --password \"my secret pass\"",
+            )],
+            vec![],
+        );
+        assert!(
+            !secret_log.contains("Alice") && !secret_log.contains("my secret pass"),
+            "{secret_log}"
+        );
     }
 }

@@ -89,8 +89,30 @@ pub enum RepairAction {
     CreateRestorePoint,
 }
 
+fn resolve_system_program(program: &str) -> Result<std::path::PathBuf, String> {
+    match program {
+        "powershell" => crate::system_powershell(),
+        "sfc" => crate::system_executable("sfc.exe"),
+        "DISM" => crate::system_executable("Dism.exe"),
+        "ipconfig" => crate::system_executable("ipconfig.exe"),
+        "netsh" => crate::system_executable("netsh.exe"),
+        "net" => crate::system_executable("net.exe"),
+        "w32tm" => crate::system_executable("w32tm.exe"),
+        other => crate::system_executable(other),
+    }
+}
+
+fn run_powershell(script: &str) -> Result<String, String> {
+    let pinned = format!("{}{script}", crate::PINNED_PS_MODULE_PATH);
+    run_cmd(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", &pinned],
+    )
+}
+
 fn run_cmd(program: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(program)
+    let exe = resolve_system_program(program)?;
+    let out = Command::new(exe)
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -130,8 +152,11 @@ pub fn run_repair(action: RepairAction) -> Result<String, String> {
         }
         RepairAction::FlushDns => run_cmd("ipconfig", &["/flushdns"]),
         RepairAction::RenewIp => {
-            let _ = run_cmd("ipconfig", &["/release"]);
-            run_cmd("ipconfig", &["/renew"])
+            let mut prefix = String::new();
+            if let Err(err) = run_cmd("ipconfig", &["/release"]) {
+                prefix = format!("Warning: ipconfig /release reported: {err}\n");
+            }
+            run_cmd("ipconfig", &["/renew"]).map(|out| format!("{prefix}{out}"))
         }
         RepairAction::NetworkReset => {
             let mut log = Vec::new();
@@ -158,12 +183,11 @@ pub fn run_repair(action: RepairAction) -> Result<String, String> {
                     "Get-NetAdapter | Where-Object {{ $_.Status -eq 'Up' }} | Set-DnsClientServerAddress -ServerAddresses ('{p}','{s}')"
                 ),
             };
-            run_cmd("powershell", &["-NoProfile", "-Command", &script])
-                .map(|_| format!("DNS updated to {}.", provider.label()))
+            run_powershell(&script).map(|_| format!("DNS updated to {}.", provider.label()))
         }
         RepairAction::CreateRestorePoint => {
             let script = "Enable-ComputerRestore -Drive \"$env:SystemDrive\\\"; Checkpoint-Computer -Description 'RustWTM Restore Point' -RestorePointType 'MODIFY_SETTINGS'";
-            run_cmd("powershell", &["-NoProfile", "-Command", script])
+            run_powershell(script)
                 .map(|_| "System restore point 'RustWTM Restore Point' created.".to_owned())
         }
     }
@@ -200,7 +224,7 @@ $adapters = Get-NetAdapter | ForEach-Object {
 }
 @($adapters) | ConvertTo-Json -Depth 4
 "#;
-    let out = run_cmd("powershell", &["-NoProfile", "-Command", script])?;
+    let out = run_powershell(script)?;
     parse_adapters_json(&out)
 }
 

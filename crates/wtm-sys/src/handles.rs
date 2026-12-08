@@ -506,28 +506,34 @@ fn object_name(handle: HANDLE) -> Option<String> {
 /// The text of the `UNICODE_STRING` at byte `offset` of `buf`, if its
 /// characters lie inside `buf`.
 fn unicode_string_at(buf: &[u64], offset: usize) -> Option<String> {
-    let bytes = buf.len() * 8;
-    if offset + 16 > bytes {
+    let bytes = buf.len().checked_mul(8)?;
+    let header_end = offset.checked_add(8 + size_of::<usize>())?;
+    if header_end > bytes {
         return None;
     }
-    let base = buf.as_ptr().cast::<u8>();
-    // SAFETY: the 16-byte header lies within `buf` (checked above).
-    let (length, pointer) = unsafe {
-        let length = base.add(offset).cast::<u16>().read_unaligned();
-        let pointer = base.add(offset + 8).cast::<usize>().read_unaligned();
-        (usize::from(length), pointer)
-    };
+    // SAFETY: `bytes` covers the readable backing storage of `buf`.
+    let raw_bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), bytes) };
+    let length = usize::from(u16::from_le_bytes(
+        raw_bytes[offset..offset + 2].try_into().ok()?,
+    ));
+    let pointer = usize::from_ne_bytes(raw_bytes[offset + 8..header_end].try_into().ok()?);
     if length == 0 || pointer == 0 {
         return Some(String::new());
     }
-    let start = base as usize;
-    if pointer < start || pointer + length > start + bytes {
+    if !length.is_multiple_of(2) {
         return None;
     }
-    // SAFETY: the characters lie within `buf` (checked above).
-    let units =
-        unsafe { std::slice::from_raw_parts(base.add(pointer - start).cast::<u16>(), length / 2) };
-    Some(String::from_utf16_lossy(units))
+    let start = buf.as_ptr() as usize;
+    let rel = pointer.checked_sub(start)?;
+    let rel_end = rel.checked_add(length)?;
+    let slice = raw_bytes.get(rel..rel_end)?;
+    let units: Vec<u16> = slice
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[a, b]| u16::from_le_bytes([a, b]))
+        .collect();
+    Some(String::from_utf16_lossy(&units))
 }
 
 /// Object type indexes to names ("File", "Key", …), from one query.

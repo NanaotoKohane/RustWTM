@@ -277,14 +277,31 @@ impl Toolbox {
     /// `create_time` is required, so a process that took the PID since the
     /// listing is never the one changed.
     fn control_target(&mut self, args: &Value) -> Result<ProcessRef, String> {
-        if args.get("create_time").is_none_or(Value::is_null) {
+        let ct = args.get("create_time").filter(|v| !v.is_null()).ok_or(
+            "`create_time` (from list_processes) is required, so that a process that took \
+             the PID since is never changed",
+        )?;
+        let is_positive = match ct {
+            Value::String(s) => s.trim().parse::<i64>().is_ok_and(|t| t > 0),
+            _ => ct.as_i64().map_or_else(
+                || ct.as_f64().is_some_and(|t| t.is_finite() && t > 0.0),
+                |t| t > 0,
+            ),
+        };
+        if !is_positive {
             return Err(
-                "`create_time` (from list_processes) is required, so that a process that took \
-                 the PID since is never changed"
+                "`create_time` (from list_processes) must be a positive timestamp, so that a \
+                 process that took the PID since is never changed"
                     .into(),
             );
         }
-        self.target(args)
+        let target = self.target(args)?;
+        if target.create_time <= 0 {
+            return Err(
+                "process creation time is unavailable for this target (`create_time`)".into(),
+            );
+        }
+        Ok(target)
     }
 
     fn run_tool(&mut self, name: &str, args: &Value) -> Result<String, String> {

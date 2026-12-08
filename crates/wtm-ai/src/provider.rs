@@ -176,7 +176,7 @@ impl<T: Transport> Client<T> {
                 Some(status),
                 format!(
                     "the provider's answer is not JSON: {}",
-                    snippet(&String::from_utf8_lossy(&reply))
+                    crate::redact::redact(&snippet(&String::from_utf8_lossy(&reply)))
                 ),
             )
         })
@@ -409,7 +409,7 @@ fn error_text(status: u16, body: &[u8]) -> String {
     };
     let detail = message
         .or_else(|| (!body.is_empty()).then(|| String::from_utf8_lossy(body).into_owned()))
-        .map(|m| format!(": {}", snippet(&m)))
+        .map(|m| format!(": {}", crate::redact::redact(&snippet(&m))))
         .unwrap_or_default();
     format!("{what} (HTTP {status}){detail}")
 }
@@ -625,6 +625,11 @@ mod tests {
         let html = format!("<html>{}</html>", "x".repeat(2000));
         let e = error_text(502, html.as_bytes());
         assert!(e.chars().count() < 400, "{e}");
+        let echoed =
+            br#"{"error":{"message":"bad key sk-ant-api03-abcdefghijklmnopqrstuvwxyz012345"}}"#;
+        let redacted = error_text(401, echoed);
+        assert!(!redacted.contains("sk-ant-"), "{redacted}");
+        assert!(redacted.contains("[redacted]"), "{redacted}");
         let fake = Fake::new(307, json!({}));
         let client =
             Client::new(cfg(ProviderKind::Anthropic, ""), Some("k".into()), &fake).unwrap();

@@ -47,7 +47,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 # Stable repository identity: follows the existing project through transfers.
-$RepositoryId = 1425760656
+$RepositoryId = 1488048834
 $Asset = 'rustwtm-x86_64-pc-windows-msvc.zip'
 $Binaries = 'rustwtm.exe', 'wtm.exe', 'wtm-service.exe'
 $ServiceName = 'RustWTM'
@@ -95,8 +95,14 @@ function Resolve-InstallDirectory([string]$Dir, [switch]$Portable) {
             Join-Path $env:ProgramFiles 'RustWTM'
         }
     }
+    if ($Dir -match '%' -or ($Dir.ToCharArray() | Where-Object { [char]::IsControl($_) })) {
+        throw 'InstallDir cannot contain % or control characters.'
+    }
     $full = [IO.Path]::GetFullPath($Dir)
     $trimmed = $full.TrimEnd('\', '/')
+    if ($trimmed -match '%' -or ($trimmed.ToCharArray() | Where-Object { [char]::IsControl($_) })) {
+        throw 'InstallDir cannot contain % or control characters.'
+    }
     if ($trimmed -ieq [IO.Path]::GetPathRoot($full).TrimEnd('\', '/')) {
         throw 'Choose a RustWTM directory inside the drive or share.'
     }
@@ -140,6 +146,9 @@ function Close-TargetGui([string]$Dir, [switch]$Portable) {
 }
 
 function Get-ReleaseFiles([string]$Tag, [string]$Destination) {
+    if ($Tag -cne 'latest' -and $Tag -notmatch '^v?\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+        throw "Invalid release version tag: $Tag"
+    }
     $api = if ($Tag -eq 'latest') {
         "https://api.github.com/repositories/$RepositoryId/releases/latest"
     } else {
@@ -150,6 +159,10 @@ function Get-ReleaseFiles([string]$Tag, [string]$Destination) {
     $sum = $release.assets | Where-Object name -EQ "$Asset.sha256"
     if (-not $zip -or -not $sum) {
         throw "Release $($release.tag_name) has no $Asset (or its .sha256)."
+    }
+    $trustedAssetUrl = '^https://(github\.com|objects\.githubusercontent\.com|release-assets\.githubusercontent\.com)(:443)?/[^\s]*$'
+    if ($zip.browser_download_url -notmatch $trustedAssetUrl -or $sum.browser_download_url -notmatch $trustedAssetUrl) {
+        throw 'Untrusted release asset download URL.'
     }
     Write-Step "Downloading RustWTM $($release.tag_name)"
     $zipPath = Join-Path $Destination $Asset
@@ -176,9 +189,13 @@ function Build-FromSource([string]$Path) {
     Write-Step "Building $root (release)"
     Push-Location $root
     try {
-        cargo build --release --workspace
+        cargo build --locked --release --workspace
         if ($LASTEXITCODE -ne 0) { throw 'cargo build failed.' }
-        & (Join-Path $root 'scripts/build-hardware.ps1') -OutputDir 'target/release/hardware' | Out-Host
+        if (Get-Command dotnet -ErrorAction SilentlyContinue) {
+            & (Join-Path $root 'scripts/build-hardware.ps1') -OutputDir 'target/release/hardware' | Out-Host
+        } else {
+            Write-Step 'Skipping optional hardware provider build (.NET SDK not found)'
+        }
     } finally {
         Pop-Location
     }
@@ -233,6 +250,10 @@ try {
     foreach ($b in $Binaries) {
         if (-not (Test-Path (Join-Path $source $b))) { throw "$b is missing from $source." }
     }
+    $straySourceDlls = @(Get-ChildItem -LiteralPath $source -Filter '*.dll' -File -ErrorAction SilentlyContinue)
+    if ($straySourceDlls.Count -gt 0) {
+        throw "Unexpected DLL beside executables in ${source}: $($straySourceDlls.Name -join ', ')"
+    }
 
     Close-TargetGui $InstallDir -Portable:$DownloadOnly
     if ($service -and $service.Status -ne 'Stopped') {
@@ -259,7 +280,8 @@ try {
             if (Test-Path -LiteralPath $to) {
                 & {
                     $PSNativeCommandUseErrorActionPreference = $false
-                    cmd.exe /c rd /s /q "$to"
+                    $cmdExe = Join-Path ([Environment]::GetFolderPath('System')) 'cmd.exe'
+                    & $cmdExe /d /c rd /s /q "$to"
                     if ($LASTEXITCODE -ne 0) {
                         throw "Could not remove the previous directory at $to (exit code $LASTEXITCODE). Close any programs using it and retry."
                     }
@@ -270,6 +292,10 @@ try {
     }
 
     if ($DownloadOnly) {
+        $strayInstallDlls = @(Get-ChildItem -LiteralPath $InstallDir -Filter '*.dll' -File -ErrorAction SilentlyContinue)
+        if ($strayInstallDlls.Count -gt 0) {
+            throw "Unexpected DLL in portable install directory ${InstallDir}: $($strayInstallDlls.Name -join ', ')"
+        }
         Write-Host "`nRustWTM extracted to $InstallDir (portable; service not installed)." -ForegroundColor Green
         return
     }
@@ -300,5 +326,8 @@ try {
     }
 } finally {
     # rd never follows a link inside; Remove-Item in Windows PowerShell may.
-    if (Test-Path -LiteralPath $work) { cmd.exe /c rd /s /q "$work" }
+    if (Test-Path -LiteralPath $work) {
+        $cmdExe = Join-Path ([Environment]::GetFolderPath('System')) 'cmd.exe'
+        & $cmdExe /d /c rd /s /q "$work"
+    }
 }

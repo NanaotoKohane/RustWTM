@@ -14,7 +14,7 @@ if (-not $definition) { throw 'Missing release discovery function' }
 . ([ScriptBlock]::Create($definition.Extent.Text))
 $RepositoryId = [long][regex]::Match($text, '(?m)^\$RepositoryId = ([0-9]+)').Groups[1].Value
 $Asset = [regex]::Match($text, "(?m)^\`$Asset = '([^']+)'").Groups[1].Value
-if ($RepositoryId -ne 1425760656 -or $Asset -ne 'rustwtm-x86_64-pc-windows-msvc.zip') { throw 'Unexpected official repository or asset identity' }
+if ($RepositoryId -ne 1488048834 -or $Asset -ne 'rustwtm-x86_64-pc-windows-msvc.zip') { throw 'Unexpected official repository or asset identity' }
 $script:requests = [Collections.Generic.List[string]]::new()
 $script:hash = 'A' * 64
 $script:extracts = 0
@@ -48,7 +48,7 @@ foreach ($repository in 'ersinkoc/RustWTM','rustwtm/rustwtm') {
     }
     foreach ($tag in 'latest','v0.28.0') {
         $suffix = if ($tag -eq 'latest') { 'latest' } else { "tags/$tag" }
-        $script:expectedApi = "https://api.github.com/repositories/1425760656/releases/$suffix"
+        $script:expectedApi = "https://api.github.com/repositories/1488048834/releases/$suffix"
         $script:requests.Clear()
         $script:extracts = 0
         $null = Get-ReleaseFiles $tag (Join-Path $env:TEMP 'rustwtm-discovery-never-written')

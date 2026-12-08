@@ -11,9 +11,9 @@ use windows::Win32::Foundation::{
     E_FAIL, FILETIME, HANDLE, NTSTATUS, S_FALSE, UNICODE_STRING, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::{
-    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, LookupAccountSidW,
-    SID_NAME_USE, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenElevation,
-    TokenIntegrityLevel, TokenUser,
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
+    LookupAccountSidW, SID_NAME_USE, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    TOKEN_USER, TokenElevation, TokenIntegrityLevel, TokenUser,
 };
 use windows::Win32::System::Diagnostics::Debug::{
     CONTEXT_FLAGS, IsProcessSnapshotCallback, MINIDUMP_CALLBACK_INFORMATION,
@@ -496,15 +496,34 @@ impl ProcessHandle {
         nt_ok("NtQueryInformationProcess", status)?;
         // SAFETY: on success the buffer starts with a UNICODE_STRING whose
         // text lies inside the same buffer.
-        let text = unsafe {
+        let units = unsafe {
             let s = &*buf.as_ptr().cast::<UNICODE_STRING>();
-            if s.Length == 0 || s.Buffer.is_null() {
-                &[][..]
+            let byte_len = usize::from(s.Length);
+            if byte_len == 0 || s.Buffer.is_null() || !byte_len.is_multiple_of(2) {
+                Vec::new()
             } else {
-                std::slice::from_raw_parts(s.Buffer.0, usize::from(s.Length) / 2)
+                let buf_start = buf.as_ptr() as usize;
+                let buf_bytes = buf.len() * 8;
+                let ptr = s.Buffer.0 as usize;
+                let Some(rel) = ptr.checked_sub(buf_start) else {
+                    return Err(unsupported());
+                };
+                let Some(rel_end) = rel.checked_add(byte_len) else {
+                    return Err(unsupported());
+                };
+                if rel_end > buf_bytes {
+                    return Err(unsupported());
+                }
+                let bytes = std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf_bytes);
+                bytes[rel..rel_end]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&[a, b]| u16::from_le_bytes([a, b]))
+                    .collect()
             }
         };
-        Ok(crate::utf16_lossy(text))
+        Ok(crate::utf16_lossy(&units))
     }
 
     /// The process's current (working) directory, read from its process
@@ -704,15 +723,30 @@ impl ProcessHandle {
                 &mut len,
             )?
         };
+        let needed = len as usize;
+        if needed < size_of::<TOKEN_MANDATORY_LABEL>() || buf.len() * 8 < needed {
+            return Err(windows::core::Error::from(E_FAIL).into());
+        }
         // SAFETY: on success the buffer holds a TOKEN_MANDATORY_LABEL whose
         // SID points into the same buffer, which outlives these reads.
         let rid = unsafe {
             let sid = (*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
-            let count = *GetSidSubAuthorityCount(sid);
+            if sid.0.is_null() || !IsValidSid(sid).as_bool() {
+                return Err(windows::core::Error::from(E_FAIL).into());
+            }
+            let count_ptr = GetSidSubAuthorityCount(sid);
+            if count_ptr.is_null() {
+                return Err(windows::core::Error::from(E_FAIL).into());
+            }
+            let count = *count_ptr;
             if count == 0 {
                 return Err(windows::core::Error::from(E_FAIL).into());
             }
-            *GetSidSubAuthority(sid, u32::from(count) - 1)
+            let auth_ptr = GetSidSubAuthority(sid, u32::from(count) - 1);
+            if auth_ptr.is_null() {
+                return Err(windows::core::Error::from(E_FAIL).into());
+            }
+            *auth_ptr
         };
         Ok(Integrity::from_rid(rid))
     }

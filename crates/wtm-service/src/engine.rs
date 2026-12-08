@@ -85,8 +85,10 @@ pub fn default_data_dir() -> PathBuf {
 /// this executable, which tells the user and exits.
 fn block_debugger() -> Option<String> {
     let gui = std::env::current_exe().ok()?.with_file_name("rustwtm.exe");
-    gui.exists()
-        .then(|| format!("\"{}\" --blocked", gui.display()))
+    if !gui.exists() || wtm_sys::security::ensure_only_admins_control(&gui).is_err() {
+        return None;
+    }
+    Some(format!("\"{}\" --blocked", gui.display()))
 }
 
 fn open_blocker(root: &BlockRoot, debugger: Option<String>, events: &EventLog) -> Option<Blocker> {

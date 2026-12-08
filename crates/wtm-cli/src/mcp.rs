@@ -97,10 +97,20 @@ impl Server {
             return Err((-32602, format!("unknown tool: {name}")));
         }
         let args = params.get("arguments").cloned().unwrap_or(json!({}));
-        Ok(match self.tools.run(name, &args) {
-            Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
-            Err(e) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
-        })
+        Ok(format_tool_outcome(self.tools.run(name, &args)))
+    }
+}
+
+fn format_tool_outcome(outcome: Result<String, String>) -> Value {
+    match outcome {
+        Ok(text) => {
+            let text = wtm_ai::redact::redact(&text);
+            json!({ "content": [{ "type": "text", "text": text }] })
+        }
+        Err(e) => {
+            let e = wtm_ai::redact::redact(&e);
+            json!({ "content": [{ "type": "text", "text": e }], "isError": true })
+        }
     }
 }
 
@@ -162,16 +172,60 @@ fn prompt(params: &Value) -> Result<Value, (i64, String)> {
     }))
 }
 
+const MAX_LINE_BYTES: usize = 1024 * 1024;
+
+fn read_bounded_line(
+    input: &mut impl BufRead,
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<Option<bool>> {
+    out.clear();
+    let mut oversized = false;
+    loop {
+        let buf = input.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(if out.is_empty() && !oversized {
+                None
+            } else {
+                Some(!oversized)
+            });
+        }
+        let newline = buf.iter().position(|&b| b == b'\n');
+        let chunk = newline.unwrap_or(buf.len());
+        if !oversized {
+            if out.len().saturating_add(chunk) > limit {
+                oversized = true;
+                out.clear();
+            } else {
+                out.extend_from_slice(&buf[..chunk]);
+            }
+        }
+        let step = newline.map_or(buf.len(), |pos| pos + 1);
+        input.consume(step);
+        if newline.is_some() {
+            return Ok(Some(!oversized));
+        }
+    }
+}
+
 /// Serves one client until its input ends.
 pub fn run(
-    input: impl BufRead,
+    mut input: impl BufRead,
     mut output: impl Write,
     allow_control: bool,
 ) -> std::io::Result<()> {
     let mut server = Server::new(allow_control);
-    // Raw lines: one that is not UTF-8 is a parse error, not the end.
-    for line in input.split(b'\n') {
-        let line = line?;
+    let mut line = Vec::new();
+    while let Some(within_limit) = read_bounded_line(&mut input, &mut line, MAX_LINE_BYTES)? {
+        if !within_limit {
+            writeln!(
+                output,
+                "{}",
+                error_reply(-32600, "request exceeds size limit")
+            )?;
+            output.flush()?;
+            continue;
+        }
         if line.trim_ascii().is_empty() {
             continue;
         }
@@ -371,12 +425,17 @@ mod tests {
             json!(["pid", "create_time", "priority"])
         );
         assert!(priority["inputSchema"]["properties"]["priority"].is_object());
-        // Without its start time a PID may name a later process: refused.
-        let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"suspend_process","arguments":{"pid":me}}});
-        let replies = talk(&[call], true);
-        assert_eq!(replies[0]["result"]["isError"], true);
-        let text = replies[0]["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("`create_time`"), "{text}");
+        for bad_ct in [None, Some(json!(0)), Some(json!("0")), Some(json!(-1))] {
+            let mut args = json!({"pid": me});
+            if let Some(ct) = bad_ct {
+                args["create_time"] = ct;
+            }
+            let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"suspend_process","arguments":args}});
+            let replies = talk(&[call], true);
+            assert_eq!(replies[0]["result"]["isError"], true);
+            let text = replies[0]["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("`create_time`"), "{text}");
+        }
     }
 
     #[test]
@@ -416,5 +475,46 @@ mod tests {
         run("{not json\n".as_bytes(), &mut out, false).unwrap();
         let reply: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(reply["error"]["code"], -32700);
+    }
+
+    #[test]
+    fn oversized_line_is_rejected_without_stopping_server() {
+        let huge = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{}\"}}\n",
+            "a".repeat(MAX_LINE_BYTES + 64)
+        );
+        let ping = json!({"jsonrpc":"2.0","id":2,"method":"ping"});
+        let input = format!("{huge}{ping}\n");
+        let mut out = Vec::new();
+        run(input.as_bytes(), &mut out, false).unwrap();
+        let replies: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["error"]["code"], -32600);
+        assert!(
+            replies[0]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("size limit")
+        );
+        assert_eq!(replies[1]["id"], 2);
+
+        let ok = format_tool_outcome(Ok(
+            "cmd --password \"my secret\" sk-ant-api03-abcdefghijklmnopqrstuvwxyz".into(),
+        ));
+        let ok_text = ok["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !ok_text.contains("my secret") && !ok_text.contains("sk-ant-"),
+            "{ok_text}"
+        );
+        let err = format_tool_outcome(Err(
+            "failed with gsk_abcdefghijklmnopqrstuvwxyz012345".into()
+        ));
+        assert_eq!(err["isError"], true);
+        let err_text = err["content"][0]["text"].as_str().unwrap();
+        assert!(!err_text.contains("gsk_"), "{err_text}");
     }
 }

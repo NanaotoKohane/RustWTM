@@ -161,6 +161,23 @@ fn op_key(op: &TweakOp, idx: usize) -> String {
     }
 }
 
+fn run_schtasks_change(task: &str, flag: &str) -> Result<(), String> {
+    let exe = crate::system_executable("schtasks.exe")?;
+    let out = Command::new(exe)
+        .args(["/Change", "/TN", task, flag])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("schtasks: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "schtasks {flag} failed for {task}: {}",
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
 fn read_op_applied(op: &TweakOp) -> bool {
     match op {
         TweakOp::Reg {
@@ -183,7 +200,10 @@ fn read_op_applied(op: &TweakOp) -> bool {
             .open_subkey_with_flags(path, KEY_READ)
             .is_ok(),
         TweakOp::DisableTask(task) => {
-            let Ok(out) = Command::new("schtasks")
+            let Ok(exe) = crate::system_executable("schtasks.exe") else {
+                return false;
+            };
+            let Ok(out) = Command::new(exe)
                 .args(["/Query", "/TN", task, "/FO", "LIST"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output()
@@ -264,14 +284,13 @@ pub fn apply_tweak(id: &str) -> Result<(), String> {
                     let _ = k.set_value("", &"");
                 }
                 TweakOp::DisableTask(task) => {
-                    entry_map.entry(key_id).or_insert_with(|| {
-                        let enabled = !read_op_applied(op);
-                        BackupEntry::TaskEnabled(enabled)
-                    });
-                    let _ = Command::new("schtasks")
-                        .args(["/Change", "/TN", task, "/Disable"])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output();
+                    let already_applied = read_op_applied(op);
+                    entry_map
+                        .entry(key_id)
+                        .or_insert(BackupEntry::TaskEnabled(!already_applied));
+                    if !already_applied {
+                        run_schtasks_change(task, "/Disable")?;
+                    }
                 }
             }
             done += 1;
@@ -332,10 +351,7 @@ pub fn undo_tweak(id: &str) -> Result<(), String> {
             }
             TweakOp::DisableTask(task) => {
                 if matches!(prev, BackupEntry::TaskEnabled(true)) {
-                    let _ = Command::new("schtasks")
-                        .args(["/Change", "/TN", task, "/Enable"])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output();
+                    run_schtasks_change(task, "/Enable")?;
                 }
             }
         }

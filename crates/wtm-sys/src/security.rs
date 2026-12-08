@@ -3,7 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HLOCAL, LocalFree,
+    E_ACCESSDENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HLOCAL,
+    LocalFree,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
@@ -353,6 +354,37 @@ pub fn only_admins_control(path: &Path) -> Result<bool> {
     Ok(trustworthy(&handle, &trusted)? == Some(true))
 }
 
+/// Returns whether `path` starts with a local drive letter prefix (`C:\...` or
+/// `\\?\C:\...`) and has only normal path components with no traversal or UNC.
+pub fn is_plain_local_disk_path(path: &Path) -> bool {
+    let mut comps = path.components();
+    let Some(std::path::Component::Prefix(prefix)) = comps.next() else {
+        return false;
+    };
+    if !matches!(
+        prefix.kind(),
+        std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+    ) {
+        return false;
+    }
+    if !matches!(comps.next(), Some(std::path::Component::RootDir)) {
+        return false;
+    }
+    comps.all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Fails closed unless `path` exists and is controlled solely by built-in
+/// privileged principals.
+pub fn ensure_only_admins_control(path: &Path) -> Result<()> {
+    if only_admins_control(path)? {
+        return Ok(());
+    }
+    Err(crate::Error::Win32(windows::core::Error::new(
+        E_ACCESSDENIED,
+        control_refusal(path),
+    )))
+}
+
 /// Whether nobody but SYSTEM, Administrators and TrustedInstaller can move,
 /// remove or take any folder `path` lies in, so that `path` keeps naming
 /// what it names. The path must be absolute and plain (no `.` or `..`), and
@@ -609,6 +641,22 @@ pub fn current_user_sid() -> Result<String> {
     let mut raw = HANDLE::default();
     // SAFETY: `raw` receives a token handle that OwnedHandle closes.
     unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw)? };
+    token_user_sid(&OwnedHandle::new(raw))
+}
+
+/// The SID of the account running `pid`.
+pub fn process_user_sid(pid: u32) -> Result<String> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Security::TOKEN_QUERY;
+    use windows::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: `OpenProcess` returns an owning handle closed by `OwnedHandle`.
+    let process =
+        OwnedHandle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)? });
+    let mut raw = HANDLE::default();
+    // SAFETY: `raw` receives a token handle closed by `OwnedHandle`.
+    unsafe { OpenProcessToken(process.raw(), TOKEN_QUERY, &mut raw)? };
     token_user_sid(&OwnedHandle::new(raw))
 }
 
@@ -1041,5 +1089,28 @@ mod tests {
         std::fs::remove_dir(&aside).unwrap();
         assert!(target.join("precious.txt").exists());
         std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn ensure_only_admins_control_rejects_user_writable_file() {
+        let dir = scratch("untrusted-exe");
+        let file = dir.join("fake.exe");
+        std::fs::write(&file, b"not-an-exe").unwrap();
+        let err = ensure_only_admins_control(&file).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        let ps = crate::shell::system_directory()
+            .unwrap()
+            .join("WindowsPowerShell/v1.0/powershell.exe");
+        ensure_only_admins_control(&ps).unwrap();
+        assert_eq!(
+            process_user_sid(std::process::id()).unwrap(),
+            current_user_sid().unwrap()
+        );
+        assert!(is_plain_local_disk_path(Path::new(r"C:\Tools\app.exe")));
+        assert!(!is_plain_local_disk_path(Path::new(
+            r"\\server\share\app.exe"
+        )));
+        assert!(!is_plain_local_disk_path(Path::new(r"C:\Tools\..\app.exe")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

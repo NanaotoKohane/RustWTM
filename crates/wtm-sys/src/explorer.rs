@@ -161,11 +161,15 @@ impl Drop for Real {
 
 /// Restarts the desktop's Explorer. Blocks for up to about ten seconds.
 pub fn restart() -> std::result::Result<Restarted, String> {
-    let windows = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let windows = crate::shell::system_directory()
+        .map_err(|e| e.to_string())?
+        .parent()
+        .ok_or_else(|| "Windows directory is unavailable".to_string())?
+        .to_path_buf();
+    let explorer = windows.join("explorer.exe");
+    crate::security::ensure_only_admins_control(&explorer).map_err(|e| e.to_string())?;
     let mut real = Real {
-        explorer: windows.join("explorer.exe"),
+        explorer,
         prepared: None,
     };
     restart_with(&mut real)

@@ -170,15 +170,22 @@ fn fetch(
 /// `buf` must hold a `T`-table: a `u32` count followed by that many `R` rows
 /// at offset `rows_offset`.
 unsafe fn rows<R: Copy>(buf: &[u64], rows_offset: usize) -> Vec<R> {
-    if buf.is_empty() {
+    let total_bytes = buf.len() * 8;
+    let Some(available) = total_bytes.checked_sub(rows_offset) else {
+        return Vec::new();
+    };
+    if total_bytes < size_of::<u32>() {
         return Vec::new();
     }
     let base = buf.as_ptr().cast::<u8>();
-    // SAFETY: guaranteed by the caller.
+    // SAFETY: `total_bytes >= size_of::<u32>()` and `rows_offset <= total_bytes` are checked above,
+    // and each row read is unaligned within the verified slice bound.
     unsafe {
-        let count = *base.cast::<u32>() as usize;
+        let declared = usize::try_from(base.cast::<u32>().read_unaligned()).unwrap_or(0);
+        let max_rows = available.checked_div(size_of::<R>()).unwrap_or(0);
+        let count = declared.min(max_rows);
         let first = base.add(rows_offset).cast::<R>();
-        (0..count).map(|i| *first.add(i)).collect()
+        (0..count).map(|i| first.add(i).read_unaligned()).collect()
     }
 }
 

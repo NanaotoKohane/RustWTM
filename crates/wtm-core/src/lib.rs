@@ -19,6 +19,7 @@ pub mod packages;
 pub mod ports;
 pub mod power;
 mod probe;
+pub use probe::{PINNED_PS_MODULE_PATH, system_executable, system_powershell, windows_executable};
 pub mod project;
 mod protection;
 pub mod repair;

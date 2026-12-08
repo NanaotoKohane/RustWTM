@@ -52,6 +52,8 @@ impl std::fmt::Display for ProtocolMismatch {
 impl std::error::Error for ProtocolMismatch {}
 
 const MAX_FRAME: usize = 32 * 1024 * 1024;
+/// Bounds client request frames separately from 32 MiB response snapshots.
+pub const MAX_REQUEST_FRAME: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Request {
@@ -407,6 +409,14 @@ pub fn read_frame<T: DeserializeOwned>(r: &mut impl Read) -> io::Result<T> {
     read_frame_with(r, &mut Vec::new())
 }
 
+/// Reads a frame enforcing the stricter of `max_bytes` and the wire limit.
+pub fn read_frame_limited<T: DeserializeOwned>(
+    r: &mut impl Read,
+    max_bytes: usize,
+) -> io::Result<T> {
+    read_frame_bounded(r, &mut Vec::new(), MAX_FRAME.min(max_bytes))
+}
+
 /// [`write_frame`] encoding into `buf`, which keeps its capacity for the
 /// next frame: a connection sending a snapshot every second then stops
 /// growing a fresh buffer from nothing each time. The length and the body go
@@ -430,10 +440,18 @@ pub fn write_frame_with<T: Serialize>(
 
 /// [`read_frame`] reading the body into `buf`, which keeps its capacity.
 pub fn read_frame_with<T: DeserializeOwned>(r: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<T> {
+    read_frame_bounded(r, buf, MAX_FRAME)
+}
+
+fn read_frame_bounded<T: DeserializeOwned>(
+    r: &mut impl Read,
+    buf: &mut Vec<u8>,
+    limit: usize,
+) -> io::Result<T> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len) as usize;
-    if len > MAX_FRAME {
+    if len > limit {
         return Err(invalid("frame too large"));
     }
     // Grown as the body arrives: a header alone commits nothing.
@@ -691,6 +709,10 @@ mod tests {
         let e = read_frame_with::<Request>(&mut Trickle(Cursor::new(wire)), &mut buf).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
         assert!(buf.capacity() < 64 << 10, "{} bytes taken", buf.capacity());
+        let oversized = ((MAX_REQUEST_FRAME + 1) as u32).to_le_bytes();
+        let e = read_frame_limited::<Request>(&mut Cursor::new(oversized), MAX_REQUEST_FRAME)
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

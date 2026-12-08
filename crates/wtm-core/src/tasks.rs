@@ -45,7 +45,8 @@ fn parse_csv_row(line: &str) -> Vec<String> {
 
 /// Lists scheduled tasks from Windows Task Scheduler.
 pub fn list_tasks() -> Result<Vec<ScheduledTask>, String> {
-    let out = Command::new("schtasks")
+    let exe = crate::system_executable("schtasks.exe")?;
+    let out = Command::new(exe)
         .args(["/Query", "/FO", "CSV", "/NH", "/V"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -103,7 +104,8 @@ pub fn set_task_enabled(path: &str, enabled: bool) -> Result<(), String> {
         return Err("Invalid scheduled task path".into());
     }
     let flag = if enabled { "/Enable" } else { "/Disable" };
-    let out = Command::new("schtasks")
+    let exe = crate::system_executable("schtasks.exe")?;
+    let out = Command::new(exe)
         .args(["/Change", "/TN", path, flag])
         .creation_flags(CREATE_NO_WINDOW)
         .output()

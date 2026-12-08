@@ -72,6 +72,57 @@ struct ApiAsset {
     browser_download_url: String,
 }
 
+/// Whether `url` uses HTTPS on an expected GitHub release host without userinfo or control chars.
+pub fn is_trusted_release_url(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some(rest) = url
+        .get(..8)
+        .filter(|s| s.eq_ignore_ascii_case("https://"))
+        .map(|_| &url[8..])
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return false;
+    }
+    let host = match authority.split_once(':') {
+        Some((h, "443")) => h,
+        Some(_) => return false,
+        None => authority,
+    };
+    host.eq_ignore_ascii_case("github.com")
+        || host.eq_ignore_ascii_case("objects.githubusercontent.com")
+        || host.eq_ignore_ascii_case("release-assets.githubusercontent.com")
+}
+
+fn safe_msi_filename(url: &str) -> Result<&str, String> {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("unsafe installer filename in URL".into());
+    }
+    let path_part = url.split(['?', '#']).next().unwrap_or("");
+    let name = path_part.rsplit('/').next().unwrap_or("");
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains("..")
+        || name.contains(['\\', ':', '"'])
+        || !name.to_ascii_lowercase().ends_with(".msi")
+    {
+        return Err(format!("unsafe installer filename in URL: {name}"));
+    }
+    let mut comps = Path::new(name).components();
+    if !matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    ) {
+        return Err(format!("unsafe installer filename in URL: {name}"));
+    }
+    Ok(name)
+}
+
 /// Reads the API's answer for one release.
 pub fn parse_release(json: &[u8]) -> Result<Release, String> {
     let r: ApiRelease =
@@ -81,13 +132,16 @@ pub fn parse_release(json: &[u8]) -> Result<Release, String> {
     }
     let version =
         parse_version(&r.tag_name).ok_or_else(|| format!("unexpected tag {}", r.tag_name))?;
+    if !is_trusted_release_url(&r.html_url) {
+        return Err("untrusted release page URL".into());
+    }
     let url = |name: &str| {
         r.assets
             .iter()
             .find(|a| a.name.eq_ignore_ascii_case(name))
             .map(|a| a.browser_download_url.clone())
     };
-    let msi = r
+    let msi = match r
         .assets
         .iter()
         .find(|a| a.name.to_ascii_lowercase().ends_with(".msi"))
@@ -96,7 +150,15 @@ pub fn parse_release(json: &[u8]) -> Result<Release, String> {
                 a.browser_download_url.clone(),
                 url(&format!("{}.sha256", a.name))?,
             ))
-        });
+        }) {
+        Some((msi_url, sha_url)) => {
+            if !is_trusted_release_url(&msi_url) || !is_trusted_release_url(&sha_url) {
+                return Err("untrusted release asset URL".into());
+            }
+            Some((msi_url, sha_url))
+        }
+        None => None,
+    };
     Ok(Release {
         version,
         tag: r.tag_name,
@@ -160,11 +222,23 @@ pub struct Download {
 /// Downloads the release's installer into `dir` and checks it against the
 /// published SHA-256. Nothing is written when the check fails.
 pub fn download(release: &Release, dir: &Path) -> Result<Download, String> {
+    download_with_url_policy(release, dir, is_trusted_release_url)
+}
+
+fn download_with_url_policy(
+    release: &Release,
+    dir: &Path,
+    allow_url: impl Fn(&str) -> bool,
+) -> Result<Download, String> {
     let (msi_url, sha_url) = release
         .msi
         .as_ref()
         .ok_or("this release has no installer")?;
-    let expected = parse_sha256(&String::from_utf8_lossy(&fetch(sha_url)?))
+    if !allow_url(msi_url) || !allow_url(sha_url) {
+        return Err("untrusted release asset URL".into());
+    }
+    let name = safe_msi_filename(msi_url)?;
+    let expected = parse_sha256(&String::from_utf8_lossy(&fetch_metadata(sha_url)?))
         .ok_or("the published checksum is unreadable")?;
     let msi = fetch(msi_url)?;
     let actual = wtm_sys::http::sha256(&msi).map_err(|e| e.to_string())?;
@@ -173,13 +247,11 @@ pub fn download(release: &Release, dir: &Path) -> Result<Download, String> {
             "the download does not match its published checksum; nothing was installed".into(),
         );
     }
-    let name = msi_url
-        .rsplit('/')
-        .next()
-        .filter(|n| !n.is_empty())
-        .unwrap_or("RustWTM.msi");
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = dir.join(name);
+    if path.parent() != Some(dir) {
+        return Err("unsafe installer destination path".into());
+    }
     std::fs::write(&path, msi).map_err(|e| format!("cannot save {}: {e}", path.display()))?;
     Ok(Download {
         path,
@@ -236,14 +308,13 @@ pub fn publisher(path: &Path) -> Publisher {
 /// Whether an installer by `update` may replace a build by `current`, and
 /// whether the elevated step must check the publisher again.
 ///
-/// An unsigned build (every release before the first signed one, and
-/// developer builds) takes an unsigned or signed installer: it has no
-/// publisher to hold the update to. A signed build takes only an installer
-/// with a valid embedded signature whose certificate has the same whole
-/// subject: the same validated name, organization, place and country, so
-/// another company of the same name cannot pass. Thumbprints are not
-/// compared: signing certificates are renewed every few days. A build whose
-/// own signature cannot be read takes nothing, rather than nothing checked.
+/// Unsigned builds and builds whose own signature cannot be read refuse
+/// automated updates rather than installing an unpinned binary: users are
+/// directed to download releases manually from the release page. A signed build
+/// takes only an installer with a valid embedded signature whose certificate
+/// has the same whole subject: the same validated name, organization, place
+/// and country, so another company of the same name cannot pass. Thumbprints
+/// are not compared: signing certificates are renewed every few days.
 pub fn publisher_policy(current: &Publisher, update: &Publisher) -> Result<bool, String> {
     match (current, update) {
         (_, Publisher::Unusable(e)) => Err(format!(
@@ -254,7 +325,11 @@ pub fn publisher_policy(current: &Publisher, update: &Publisher) -> Result<bool,
              publisher cannot be either; nothing was installed. Download the release from \
              its page instead"
         )),
-        (Publisher::Unsigned, _) => Ok(false),
+        (Publisher::Unsigned, _) => Err(
+            "this RustWTM build is unsigned, so automated updates cannot verify the installer's \
+             publisher; nothing was installed. Download the release from its page instead"
+                .into(),
+        ),
         (
             Publisher::Signed { subject: ours, .. },
             Publisher::Signed {
@@ -381,7 +456,9 @@ pub fn install(msi: &Download, relaunch: &Path, version: Version) -> Result<(), 
         "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}",
         encode_command(&launcher(&elevate, &outcome, version, &start))
     );
-    wtm_sys::shell::launch_hidden("powershell.exe", &args).map_err(|e| e.to_string())
+    let ps = crate::system_powershell()?;
+    let ps = ps.to_string_lossy();
+    wtm_sys::shell::launch_hidden(&ps, &args).map_err(|e| e.to_string())
 }
 
 /// A command that runs `script` as administrator (Windows asks) and gives
@@ -390,7 +467,8 @@ pub fn install(msi: &Download, relaunch: &Path, version: Version) -> Result<(), 
 /// exception it throws.
 fn elevate(script: &str) -> String {
     format!(
-        "& {{ $i = New-Object Diagnostics.ProcessStartInfo 'powershell.exe'; \
+        "& {{ $ps = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\\v1.0\\powershell.exe'; \
+         $i = New-Object Diagnostics.ProcessStartInfo $ps; \
          $i.UseShellExecute = $true; $i.Verb = 'runas'; $i.WindowStyle = 'Hidden'; \
          $i.Arguments = '-NoProfile -NonInteractive -EncodedCommand {}'; \
          $q = [Diagnostics.Process]::Start($i); $q.WaitForExit(); $q }}",
@@ -461,9 +539,10 @@ fn elevated_install(msi: &Download, own: Option<&Path>) -> String {
          Copy-Item -LiteralPath {} -Destination $msi\n\
          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $msi).Hash -ne '{hash}') {{ exit {CHECKSUM_CHANGED} }}\n\
          {signed}\
-         $p = Start-Process msiexec.exe -ArgumentList '/i', ('\"' + $msi + '\"'), '/passive', '/norestart' -Wait -PassThru\n\
+         $sys = [Environment]::GetFolderPath('System')\n\
+         $p = Start-Process (Join-Path $sys 'msiexec.exe') -ArgumentList '/i', ('\"' + $msi + '\"'), '/passive', '/norestart' -Wait -PassThru\n\
          exit $p.ExitCode\n\
-         }} finally {{ cmd.exe /d /c rd /s /q \"$dir\" }}\n",
+         }} finally {{ & (Join-Path ([Environment]::GetFolderPath('System')) 'cmd.exe') /d /c rd /s /q \"$dir\" }}\n",
         ps_quote(&msi.path.to_string_lossy())
     )
 }
@@ -524,7 +603,8 @@ mod tests {
             });
             let release = latest_with(|url| {
                 assert_eq!(
-                    url, "https://api.github.com/repositories/1425760656/releases/latest",
+                    url,
+                    crate::project::UPDATE_API,
                     "discovery must survive an owner/name change without trusting a reused old name"
                 );
                 Ok(serde_json::to_vec(&json).unwrap())
@@ -561,12 +641,12 @@ mod tests {
     }
 
     const JSON: &str = r#"{
-        "tag_name": "v0.8.1", "html_url": "https://github.com/x/releases/tag/v0.8.1",
+        "tag_name": "v0.8.1", "html_url": "https://github.com/NanaotoKohane/RustWTM/releases/tag/v0.8.1",
         "draft": false, "prerelease": false,
         "assets": [
-            {"name": "RustWTM-0.8.1-x64.msi", "browser_download_url": "https://dl/RustWTM-0.8.1-x64.msi"},
-            {"name": "RustWTM-0.8.1-x64.msi.sha256", "browser_download_url": "https://dl/RustWTM-0.8.1-x64.msi.sha256"},
-            {"name": "rustwtm.zip", "browser_download_url": "https://dl/rustwtm.zip"}
+            {"name": "RustWTM-0.8.1-x64.msi", "browser_download_url": "https://github.com/NanaotoKohane/RustWTM/releases/download/v0.8.1/RustWTM-0.8.1-x64.msi"},
+            {"name": "RustWTM-0.8.1-x64.msi.sha256", "browser_download_url": "https://github.com/NanaotoKohane/RustWTM/releases/download/v0.8.1/RustWTM-0.8.1-x64.msi.sha256"},
+            {"name": "rustwtm.zip", "browser_download_url": "https://github.com/NanaotoKohane/RustWTM/releases/download/v0.8.1/rustwtm.zip"}
         ]
     }"#;
 
@@ -590,8 +670,8 @@ mod tests {
         assert_eq!(
             r.msi,
             Some((
-                "https://dl/RustWTM-0.8.1-x64.msi".into(),
-                "https://dl/RustWTM-0.8.1-x64.msi.sha256".into()
+                "https://github.com/NanaotoKohane/RustWTM/releases/download/v0.8.1/RustWTM-0.8.1-x64.msi".into(),
+                "https://github.com/NanaotoKohane/RustWTM/releases/download/v0.8.1/RustWTM-0.8.1-x64.msi.sha256".into()
             ))
         );
         assert!(r.is_newer_than((0, 7, 0)) && !r.is_newer_than((0, 8, 1)));
@@ -614,6 +694,21 @@ mod tests {
             parse_release(b"<html>")
                 .unwrap_err()
                 .starts_with("unexpected answer")
+        );
+        let evil_page = JSON.replace(
+            "https://github.com/NanaotoKohane/RustWTM/releases/tag/v0.8.1",
+            "https://evil.example/v0.8.1",
+        );
+        assert!(
+            parse_release(evil_page.as_bytes())
+                .unwrap_err()
+                .contains("untrusted")
+        );
+        let evil_asset = JSON.replace("https://github.com/NanaotoKohane/RustWTM/releases/download/v0.8.1/RustWTM-0.8.1-x64.msi\"", "https://github.com@evil.example/RustWTM.msi\"");
+        assert!(
+            parse_release(evil_asset.as_bytes())
+                .unwrap_err()
+                .contains("untrusted")
         );
     }
 
@@ -735,9 +830,16 @@ mod tests {
         // Another company of the same name, validated elsewhere.
         let namesake = signed("OXOGNET OÜ", "Tartu");
         let broken = Unusable("tampered".into());
-        // Unsigned builds take what the checksum allows, as before.
-        assert_eq!(publisher_policy(&Unsigned, &Unsigned), Ok(false));
-        assert_eq!(publisher_policy(&Unsigned, &ours), Ok(false));
+        assert!(
+            publisher_policy(&Unsigned, &Unsigned)
+                .unwrap_err()
+                .contains("release from its page")
+        );
+        assert!(
+            publisher_policy(&Unsigned, &ours)
+                .unwrap_err()
+                .contains("release from its page")
+        );
         // A signed build takes only its own publisher, and says so.
         assert_eq!(publisher_policy(&ours, &ours.clone()), Ok(true));
         let refused = publisher_policy(&ours, &namesake).unwrap_err();
@@ -795,9 +897,10 @@ mod tests {
             .unwrap();
         assert!(status.success() && msi.exists());
         assert_eq!(publisher(&msi), Publisher::Unsigned);
-        assert_eq!(
-            publisher_policy(&Publisher::Unsigned, &publisher(&msi)),
-            Ok(false)
+        assert!(
+            publisher_policy(&Publisher::Unsigned, &publisher(&msi))
+                .unwrap_err()
+                .contains("release from its page")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1044,7 +1147,7 @@ mod tests {
             ),
             ("/a.msi", 200, msi.clone()),
         ]);
-        let got = download(&release(&base), &dir).unwrap();
+        let got = download_with_url_policy(&release(&base), &dir, |_| true).unwrap();
         assert_eq!(got.path, dir.join("a.msi"));
         assert_eq!(got.sha256, wtm_sys::http::sha256(&msi).unwrap());
         assert_eq!(std::fs::read(&got.path).unwrap(), msi);
@@ -1059,18 +1162,18 @@ mod tests {
             ),
             ("/a.msi", 200, msi.clone()),
         ]);
-        let err = download(&release(&base), &dir).unwrap_err();
+        let err = download_with_url_policy(&release(&base), &dir, |_| true).unwrap_err();
         assert!(err.starts_with("the download does not match"), "{err}");
         assert!(!dir.join("a.msi").exists());
 
         let base = serve(vec![("/a.msi.sha256", 200, b"garbage".to_vec())]);
         assert_eq!(
-            download(&release(&base), &dir).unwrap_err(),
+            download_with_url_policy(&release(&base), &dir, |_| true).unwrap_err(),
             "the published checksum is unreadable"
         );
         let base = serve(vec![("/a.msi.sha256", 404, Vec::new())]);
         assert!(
-            download(&release(&base), &dir)
+            download_with_url_policy(&release(&base), &dir, |_| true)
                 .unwrap_err()
                 .ends_with("answered HTTP 404")
         );
@@ -1082,6 +1185,44 @@ mod tests {
             download(&none, &dir).unwrap_err(),
             "this release has no installer"
         );
+        assert!(
+            download(&release(&base), &dir)
+                .unwrap_err()
+                .contains("untrusted")
+        );
+        let evil_host = Release {
+            msi: Some((
+                "https://github.com@evil.example/a.msi".into(),
+                "https://github.com/o/r/releases/download/v1/a.msi.sha256".into(),
+            )),
+            ..none.clone()
+        };
+        assert!(
+            download(&evil_host, &dir)
+                .unwrap_err()
+                .contains("untrusted")
+        );
+        let bad_name = Release {
+            msi: Some((
+                "https://github.com/o/r/releases/download/v1/..".into(),
+                "https://github.com/o/r/releases/download/v1/a.msi.sha256".into(),
+            )),
+            ..none
+        };
+        assert!(
+            download(&bad_name, &dir)
+                .unwrap_err()
+                .contains("unsafe installer filename")
+        );
+        assert!(is_trusted_release_url(
+            "https://objects.githubusercontent.com:443/github-production-release-asset/a.msi"
+        ));
+        assert!(is_trusted_release_url(
+            "https://release-assets.githubusercontent.com/github-production-release-asset/a.msi"
+        ));
+        assert!(!is_trusted_release_url("http://github.com/a.msi"));
+        assert!(!is_trusted_release_url("https://github.com:8443/a.msi"));
+        assert!(!is_trusted_release_url("https://github.com\n/a.msi"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

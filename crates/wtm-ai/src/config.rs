@@ -158,7 +158,11 @@ impl ProviderKind {
 
     /// Whether the data stays on this machine.
     pub fn is_local(self, base_url: &str) -> bool {
-        matches!(self, Self::Ollama | Self::LmStudio) || is_loopback_url(base_url)
+        let effective = match base_url.trim() {
+            "" => self.default_base_url(),
+            u => u,
+        };
+        is_loopback_url(effective)
     }
 }
 
@@ -373,11 +377,29 @@ impl AiConfig {
     /// Why the provider cannot be reached at all; a missing model still
     /// lets its models be listed.
     pub fn connection_problem(&self) -> Option<String> {
-        if self.base_url().is_empty() {
+        let url = self.base_url();
+        if url.is_empty() {
             return Some("enter the API address (base URL) of the server".into());
         }
-        if !self.base_url().starts_with("https://") && !self.base_url().starts_with("http://") {
+        if self.base_url.chars().any(char::is_control) || url.chars().any(char::is_whitespace) {
+            return Some("the API address contains whitespace or control characters".into());
+        }
+        let lower = url.to_ascii_lowercase();
+        let Some(rest) = lower
+            .strip_prefix("https://")
+            .or_else(|| lower.strip_prefix("http://"))
+        else {
             return Some("the API address must start with https://".into());
+        };
+        if url.contains(['?', '#']) {
+            return Some("the API address must not contain a query or fragment".into());
+        }
+        let authority = rest.split('/').next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') || rest.contains('\\') {
+            return Some("the API address host is not valid".into());
+        }
+        if lower.starts_with("http://") && !is_loopback_url(url) {
+            return Some("only https:// is allowed for non-local API addresses".into());
         }
         None
     }
@@ -510,6 +532,33 @@ mod tests {
         assert!(is_loopback_url("HTTP://LOCALHOST/v1"));
         assert!(is_loopback_url("http://127.0.0.2/v1"));
         assert!(ProviderKind::Ollama.is_local(""));
+        assert!(ProviderKind::Ollama.is_local("http://127.0.0.1:11434/v1"));
+        assert!(!ProviderKind::Ollama.is_local("https://remote.example/v1"));
+        assert!(!ProviderKind::LmStudio.is_local("https://remote.example/v1"));
         assert!(!ProviderKind::Custom.is_local("https://x.example"));
+
+        for bad in [
+            "http://ai.example/v1",
+            "https://127.0.0.1@ai.example/v1",
+            "https://api.example/v1?key=x",
+            "https://api.example/v1#frag",
+            "https://api.example/v1\n",
+            "https://\\evil.example/v1",
+        ] {
+            let cfg = AiConfig {
+                provider: ProviderKind::Ollama,
+                model: "llama".into(),
+                base_url: bad.into(),
+                ..AiConfig::default()
+            };
+            assert!(cfg.connection_problem().is_some(), "{bad}");
+        }
+        let ok_https = AiConfig {
+            provider: ProviderKind::Custom,
+            model: "m".into(),
+            base_url: "HTTPS://api.example/v1".into(),
+            ..AiConfig::default()
+        };
+        assert_eq!(ok_https.connection_problem(), None);
     }
 }

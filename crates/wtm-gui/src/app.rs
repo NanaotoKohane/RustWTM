@@ -2681,13 +2681,12 @@ fn update_bar(ui: &mut Ui, data: &Data, state: &mut UiState, commands: &mut Vec<
                         crate::theme::colored(ui, BAD, {
                             crate::i18n::format("The update failed: {0}", std::slice::from_ref(e))
                         });
-                        ui.hyperlink_to(
-                            crate::i18n::tr("Release page"),
-                            state
-                                .update_release_page
-                                .as_deref()
-                                .unwrap_or(wtm_core::update::RELEASES_PAGE),
-                        );
+                        let page = state
+                            .update_release_page
+                            .as_deref()
+                            .filter(|u| wtm_core::update::is_trusted_release_url(u))
+                            .unwrap_or(wtm_core::update::RELEASES_PAGE);
+                        ui.hyperlink_to(crate::i18n::tr("Release page"), page);
                         if ui.button(crate::i18n::tr("Dismiss")).clicked() {
                             state.update_started = false;
                         }
@@ -2709,6 +2708,11 @@ fn update_bar(ui: &mut Ui, data: &Data, state: &mut UiState, commands: &mut Vec<
                 .strong()
                 .color(crate::theme::text_color(ui, GOOD)),
             );
+            let release_page = if wtm_core::update::is_trusted_release_url(&release.page) {
+                release.page.as_str()
+            } else {
+                wtm_core::update::RELEASES_PAGE
+            };
             if data.installable && release.msi.is_some() {
                 if ui
                     .button(RichText::new(crate::i18n::tr("Update now")).strong())
@@ -2723,10 +2727,10 @@ fn update_bar(ui: &mut Ui, data: &Data, state: &mut UiState, commands: &mut Vec<
                     state.update_started = true;
                 }
             } else {
-                ui.hyperlink_to(crate::i18n::tr("Download"), &release.page)
+                ui.hyperlink_to(crate::i18n::tr("Download"), release_page)
                     .on_hover_text(crate::i18n::tr("This copy was not installed with the installer"));
             }
-            ui.hyperlink_to(crate::i18n::tr("What's new"), &release.page);
+            ui.hyperlink_to(crate::i18n::tr("What's new"), release_page);
             if ui.button(crate::i18n::tr("Later")).clicked() {
                 state.update_later = true;
             }

@@ -134,6 +134,10 @@ struct Bridge {
 
 impl Bridge {
     fn start(path: PathBuf, writable: bool) -> Result<Self, String> {
+        if writable || crate::launch::is_elevated() {
+            wtm_sys::security::ensure_only_admins_control(&path)
+                .map_err(|e| format!("Untrusted hardware helper {}: {e}", path.display()))?;
+        }
         let mut child = Command::new(path)
             .arg(if writable { "--control" } else { "--read-only" })
             .creation_flags(CREATE_NO_WINDOW)
@@ -245,7 +249,7 @@ fn helper_path() -> Option<PathBuf> {
     if path.is_file() {
         return Some(path);
     }
-    if cfg!(debug_assertions) {
+    if cfg!(all(test, debug_assertions)) {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/debug/hardware/wtm-hardware.exe");
         if path.is_file() {
@@ -392,11 +396,13 @@ impl HardwareReader {
 }
 
 fn nvidia_snapshot() -> Result<HardwareReport, String> {
-    let windows = std::env::var_os("WINDIR").ok_or("Windows directory is unavailable")?;
-    let exe = PathBuf::from(windows).join("System32/nvidia-smi.exe");
+    let exe = wtm_sys::shell::system_directory()
+        .map_err(|e| e.to_string())?
+        .join("nvidia-smi.exe");
     if !exe.is_file() {
         return Ok(HardwareReport { notice: "Build/install the optional hardware provider for CPU, motherboard, storage and fan sensors. No NVIDIA sensor provider was found.".into(), ..Default::default() });
     }
+    wtm_sys::security::ensure_only_admins_control(&exe).map_err(|e| e.to_string())?;
     let mut child = Command::new(exe).args(["--query-gpu=uuid,name,temperature.gpu,fan.speed,power.draw,clocks.current.graphics,clocks.current.memory", "--format=csv,noheader,nounits"])
         .creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
     let output = child
