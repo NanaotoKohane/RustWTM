@@ -8,6 +8,7 @@ use serde::Deserialize;
 use wtm_core::control::ProcessRef;
 use wtm_core::{ProcessInfo, protection_reason};
 
+use crate::glob::{CompiledGlob, CompiledText};
 use crate::{Action, Decision, Key, Source, glob_match};
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -226,16 +227,55 @@ struct RuleState {
     fired: bool,
 }
 
+#[derive(Debug)]
+struct CompiledRule {
+    name: Option<CompiledGlob>,
+    path: Option<CompiledGlob>,
+    cmdline: Option<CompiledText>,
+    reason: String,
+    cpu_baseline: f32,
+}
+
+impl CompiledRule {
+    fn new(rule: &Rule) -> Self {
+        Self {
+            name: rule.matcher.name.as_deref().map(CompiledGlob::new),
+            path: rule.matcher.path.as_deref().map(CompiledGlob::new),
+            cmdline: rule.matcher.cmdline.as_deref().map(CompiledText::new),
+            reason: format!("rule '{}'", rule.name),
+            cpu_baseline: rule.cpu_baseline().unwrap_or(0.0),
+        }
+    }
+
+    fn details_match(&self, i: usize, p: &ProcessInfo, details: &mut Details<'_>) -> bool {
+        if let Some(pattern) = &self.path
+            && !details
+                .get(i, p, Detail::Path)
+                .is_some_and(|path| pattern.matches(path))
+        {
+            return false;
+        }
+        self.cmdline.as_ref().is_none_or(|pattern| {
+            details
+                .get(i, p, Detail::CommandLine)
+                .is_some_and(|line| pattern.matches(line))
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct RuleEngine {
     rules: Vec<Rule>,
+    compiled: Vec<CompiledRule>,
     state: HashMap<(usize, Key), RuleState>,
 }
 
 impl RuleEngine {
     pub fn new(rules: Vec<Rule>) -> Self {
+        let compiled: Vec<CompiledRule> = rules.iter().map(CompiledRule::new).collect();
         Self {
             rules,
+            compiled,
             state: HashMap::new(),
         }
     }
@@ -243,6 +283,7 @@ impl RuleEngine {
     /// Replaces the rules; state is reset because rule indices change.
     pub fn set_rules(&mut self, rules: Vec<Rule>) {
         if rules != self.rules {
+            self.compiled = rules.iter().map(CompiledRule::new).collect();
             self.rules = rules;
             self.state.clear();
         }
@@ -289,55 +330,116 @@ impl RuleEngine {
         if self.rules.is_empty() {
             return out;
         }
-        // Once per process, not once per rule and process.
-        let protected: Vec<bool> = procs
-            .iter()
-            .map(|p| protection_reason(p.pid, &p.name).is_some())
-            .collect();
+        // Group unprotected processes by unique image name so protection and
+        // name wildcards run once per distinct name per tick instead of once
+        // per rule and process.
+        let self_pid = std::process::id();
+        let dummy_pid = if self_pid == 1 { 2 } else { 1 };
+        let mut name_ids: HashMap<&str, Option<usize>> = HashMap::new();
+        let mut unique_names: Vec<&str> = Vec::new();
+        let mut unique_lower: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut proc_name_id: Vec<usize> = vec![usize::MAX; procs.len()];
+        for (i, p) in procs.iter().enumerate() {
+            if p.pid == 0 || p.pid == 4 || p.pid == self_pid {
+                continue;
+            }
+            let entry = *name_ids.entry(p.name.as_str()).or_insert_with(|| {
+                if protection_reason(dummy_pid, &p.name).is_some() {
+                    return None;
+                }
+                let id = unique_names.len();
+                unique_names.push(p.name.as_str());
+                let lower = if p.name.is_ascii() {
+                    p.name.to_ascii_lowercase()
+                } else {
+                    p.name.to_lowercase()
+                };
+                unique_lower.entry(lower).or_default().push(id);
+                Some(id)
+            });
+            if let Some(id) = entry {
+                proc_name_id[i] = id;
+            }
+        }
+        if unique_names.is_empty() {
+            return out;
+        }
+
         let mut details = Details {
             lookup,
             procs: procs.len(),
             resolved: Vec::new(),
         };
+        let mut name_mask = vec![false; unique_names.len()];
+        let mut touched: Vec<usize> = Vec::new();
         for (idx, rule) in self.rules.iter().enumerate() {
             if unconditional_only && rule.when.is_some() {
                 continue;
             }
-            for (i, (p, &protected)) in procs.iter().zip(&protected).enumerate() {
-                if protected || !rule.matcher.name_matches(p) {
+            let compiled = &self.compiled[idx];
+            touched.clear();
+            let match_all = match &compiled.name {
+                None => true,
+                Some(pat) => {
+                    if let Some(lower) = pat.exact_ascii_lower() {
+                        if let Some(ids) = unique_lower.get(lower) {
+                            for &nid in ids {
+                                name_mask[nid] = true;
+                                touched.push(nid);
+                            }
+                        }
+                    } else {
+                        for (nid, &name) in unique_names.iter().enumerate() {
+                            if pat.matches(name) {
+                                name_mask[nid] = true;
+                                touched.push(nid);
+                            }
+                        }
+                    }
+                    if touched.is_empty() {
+                        continue;
+                    }
+                    false
+                }
+            };
+            for (i, p) in procs.iter().enumerate() {
+                let nid = proc_name_id[i];
+                if nid == usize::MAX || (!match_all && !name_mask[nid]) {
                     continue;
                 }
                 let key = (idx, (p.pid, p.create_time));
-                // State is only kept for processes a rule matches, not for
-                // every rule and process pair.
                 if self.state.get(&key).is_some_and(|s| s.fired)
-                    || !rule.matcher.details_match(i, p, &mut details)
+                    || !compiled.details_match(i, p, &mut details)
                 {
                     continue;
                 }
-                let state = self.state.entry(key).or_default();
                 let ready = match &rule.when {
                     None => true,
                     Some(c) if c.holds(p) => {
+                        let state = self.state.entry(key).or_default();
                         let since = *state.since.get_or_insert(now);
                         now - since >= Duration::from_secs(c.for_secs)
                     }
                     Some(_) => {
-                        state.since = None;
+                        self.state.remove(&key);
                         false
                     }
                 };
                 if !ready {
                     continue;
                 }
-                state.fired = true;
+                self.state.entry(key).or_default().fired = true;
                 let target = ProcessRef::from(p);
+                let baseline = p.cpu_percent.max(compiled.cpu_baseline);
                 out.extend(rule.actions.iter().map(|a| Decision::Apply {
                     source: Source::Rule,
                     target: target.clone(),
-                    action: a.resolve(p.cpu_percent.max(rule.cpu_baseline().unwrap_or(0.0))),
-                    reason: format!("rule '{}'", rule.name),
+                    action: a.resolve(baseline),
+                    reason: compiled.reason.clone(),
                 }));
+            }
+            for &nid in &touched {
+                name_mask[nid] = false;
             }
         }
         out
@@ -742,5 +844,219 @@ mod tests {
             ..Default::default()
         });
         assert!(r.validate().is_ok());
+    }
+
+    #[test]
+    fn compiled_engine_matches_naive_reference_across_ticks_and_unicode() {
+        #[derive(Default)]
+        struct Naive {
+            rules: Vec<Rule>,
+            state: HashMap<(usize, Key), RuleState>,
+        }
+        impl Naive {
+            fn eval(
+                &mut self,
+                now: Instant,
+                procs: &[ProcessInfo],
+                lookup: &mut dyn FnMut(&ProcessInfo, Detail) -> Option<String>,
+                unconditional_only: bool,
+            ) -> Vec<Decision> {
+                let mut out = Vec::new();
+                let mut details = Details::new(lookup, procs.len());
+                for (idx, rule) in self.rules.iter().enumerate() {
+                    if unconditional_only && rule.when.is_some() {
+                        continue;
+                    }
+                    for (i, p) in procs.iter().enumerate() {
+                        if protection_reason(p.pid, &p.name).is_some()
+                            || !rule.matcher.name_matches(p)
+                        {
+                            continue;
+                        }
+                        let key = (idx, (p.pid, p.create_time));
+                        if self.state.get(&key).is_some_and(|s| s.fired)
+                            || !rule.matcher.details_match(i, p, &mut details)
+                        {
+                            continue;
+                        }
+                        let state = self.state.entry(key).or_default();
+                        let ready = match &rule.when {
+                            None => true,
+                            Some(c) if c.holds(p) => {
+                                let since = *state.since.get_or_insert(now);
+                                now - since >= Duration::from_secs(c.for_secs)
+                            }
+                            Some(_) => {
+                                state.since = None;
+                                false
+                            }
+                        };
+                        if !ready {
+                            continue;
+                        }
+                        state.fired = true;
+                        let target = ProcessRef::from(p);
+                        out.extend(rule.actions.iter().map(|a| Decision::Apply {
+                            source: Source::Rule,
+                            target: target.clone(),
+                            action:
+                                a.resolve(p.cpu_percent.max(rule.cpu_baseline().unwrap_or(0.0))),
+                            reason: format!("rule '{}'", rule.name),
+                        }));
+                    }
+                }
+                if !unconditional_only && !self.state.is_empty() {
+                    let live: HashSet<Key> = procs.iter().map(|p| (p.pid, p.create_time)).collect();
+                    self.state.retain(|(_, key), _| live.contains(key));
+                }
+                out
+            }
+        }
+
+        let mut r_path = rule(None, Some("c:\\apps\\*\\*.exe"), None);
+        r_path.name = "path".into();
+        let mut r_cmd = rule(
+            Some("node.exe"),
+            None,
+            Some(Condition {
+                cpu_above: Some(5.0),
+                for_secs: 2,
+                ..Default::default()
+            }),
+        );
+        r_cmd.matcher.cmdline = Some("vitest".into());
+        r_cmd.name = "cmd".into();
+        let mut r_uni = rule(Some("k.exe"), None, None);
+        r_uni.name = "kelvin".into();
+        let mut r_cay = rule(Some("çay*"), None, None);
+        r_cay.name = "cay".into();
+        let mut r_mid = rule(Some("*mid*"), None, None);
+        r_mid.name = "mid".into();
+        let mut r_ps = rule(Some("pre*suf"), None, None);
+        r_ps.name = "presuf".into();
+        let mut r_suf = rule(Some("*.dll"), None, None);
+        r_suf.name = "suf".into();
+        let mut r_any = rule(
+            Some("*"),
+            None,
+            Some(Condition {
+                gpu_above: Some(40.0),
+                for_secs: 0,
+                ..Default::default()
+            }),
+        );
+        r_any.name = "gpu".into();
+        let rules = vec![r_path, r_cmd, r_uni, r_cay, r_mid, r_ps, r_suf, r_any];
+
+        let mut fast = RuleEngine::new(rules.clone());
+        let mut naive = Naive {
+            rules,
+            state: HashMap::new(),
+        };
+        let t0 = Instant::now();
+        let mut lookup = |p: &ProcessInfo, d: Detail| match d {
+            Detail::Path => Some(format!("C:\\Apps\\Vendor\\{}", p.name)),
+            Detail::CommandLine => (p.pid == 20).then(|| "node vitest --run".to_owned()),
+        };
+
+        let mut p_node = proc(20, "NODE.EXE", 10.0, 100);
+        p_node.gpu_percent = 5.0;
+        let mut p_gpu = proc(30, "other.exe", 1.0, 50);
+        p_gpu.gpu_percent = 50.0;
+        let procs_t0 = vec![
+            proc(4, "System", 99.0, 999),
+            proc(10, "\u{212A}.exe", 0.0, 0),
+            proc(11, "ÇAYKUR.exe", 0.0, 0),
+            proc(12, "xxMIDyy.exe", 0.0, 0),
+            proc(13, "PRE-x-SUF", 0.0, 0),
+            proc(14, "foo.DLL", 0.0, 0),
+            p_node.clone(),
+            p_gpu.clone(),
+        ];
+
+        assert_eq!(
+            fast.on_started(t0, &procs_t0, &mut lookup),
+            naive.eval(t0, &procs_t0, &mut lookup, true)
+        );
+        assert_eq!(
+            fast.tick(t0, &procs_t0, &mut lookup),
+            naive.eval(t0, &procs_t0, &mut lookup, false)
+        );
+
+        let mut p_node_drop = p_node.clone();
+        p_node_drop.cpu_percent = 1.0;
+        let procs_t1 = vec![p_node_drop, p_gpu.clone()];
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(
+            fast.tick(t1, &procs_t1, &mut lookup),
+            naive.eval(t1, &procs_t1, &mut lookup, false)
+        );
+
+        let procs_t2 = vec![p_node.clone(), p_gpu.clone()];
+        let t2 = t0 + Duration::from_secs(2);
+        assert_eq!(
+            fast.tick(t2, &procs_t2, &mut lookup),
+            naive.eval(t2, &procs_t2, &mut lookup, false)
+        );
+
+        let t3 = t0 + Duration::from_secs(5);
+        assert_eq!(
+            fast.tick(t3, &procs_t2, &mut lookup),
+            naive.eval(t3, &procs_t2, &mut lookup, false)
+        );
+
+        let mut p_node_reused = p_node;
+        p_node_reused.create_time += 100;
+        let procs_t4 = vec![p_node_reused];
+        let t4 = t0 + Duration::from_secs(6);
+        assert_eq!(
+            fast.tick(t4, &procs_t4, &mut lookup),
+            naive.eval(t4, &procs_t4, &mut lookup, false)
+        );
+        let t5 = t0 + Duration::from_secs(9);
+        assert_eq!(
+            fast.tick(t5, &procs_t4, &mut lookup),
+            naive.eval(t5, &procs_t4, &mut lookup, false)
+        );
+    }
+
+    #[test]
+    fn timer_preserved_when_detail_missing_and_state_empty_when_unheld() {
+        let mut r = rule(
+            Some("hog.exe"),
+            Some("c:\\apps\\hog.exe"),
+            Some(Condition {
+                cpu_above: Some(10.0),
+                for_secs: 2,
+                ..Default::default()
+            }),
+        );
+        r.name = "hog_path".into();
+        let mut engine = RuleEngine::new(vec![r]);
+        let t0 = Instant::now();
+        let mut present = |_: &ProcessInfo, d: Detail| {
+            (d == Detail::Path).then(|| "C:\\apps\\hog.exe".to_owned())
+        };
+        let mut missing = |_: &ProcessInfo, _: Detail| None;
+
+        let high = [proc(50, "hog.exe", 20.0, 0)];
+        let low = [proc(50, "hog.exe", 5.0, 0)];
+
+        assert!(engine.tick(t0, &low, &mut present).is_empty());
+        assert!(engine.state.is_empty());
+
+        assert!(engine.tick(t0, &high, &mut present).is_empty());
+        assert_eq!(engine.state.len(), 1);
+
+        assert!(
+            engine
+                .tick(t0 + Duration::from_secs(1), &low, &mut missing)
+                .is_empty()
+        );
+        assert_eq!(engine.state.len(), 1);
+
+        let d = engine.tick(t0 + Duration::from_secs(2), &high, &mut present);
+        assert_eq!(d.len(), 2);
+        assert!(d.iter().all(|item| item.target().pid == 50));
     }
 }
