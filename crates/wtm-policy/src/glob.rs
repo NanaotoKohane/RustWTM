@@ -31,6 +31,14 @@ pub(crate) fn eq_lowercase(name: &str, lower: &str) -> bool {
     }
 }
 
+fn eq_ascii_lower(bytes: &[u8], lower: &[u8]) -> bool {
+    bytes.len() == lower.len()
+        && bytes
+            .iter()
+            .zip(lower)
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+}
+
 fn contains_ascii_lower(haystack: &[u8], needle_lower: &[u8]) -> bool {
     if needle_lower.is_empty() {
         return true;
@@ -45,10 +53,7 @@ fn contains_ascii_lower(haystack: &[u8], needle_lower: &[u8]) -> bool {
     for i in 0..=limit {
         if haystack[i].to_ascii_lowercase() == first
             && haystack[i + n - 1].to_ascii_lowercase() == last
-            && haystack[i..i + n]
-                .iter()
-                .zip(needle_lower)
-                .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+            && eq_ascii_lower(&haystack[i..i + n], needle_lower)
         {
             return true;
         }
@@ -145,20 +150,9 @@ impl CompiledGlob {
 
     fn general_wildcard(lower: Vec<u8>) -> GlobKind {
         let min_len = lower.iter().filter(|&&b| b != b'*').count();
-        let prefix: Vec<u8> = lower
-            .iter()
-            .take_while(|&&b| b != b'*' && b != b'?')
-            .copied()
-            .collect();
-        let suffix: Vec<u8> = lower
-            .iter()
-            .rev()
-            .take_while(|&&b| b != b'*' && b != b'?')
-            .copied()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
+        let mut literals = lower.split(|&b| matches!(b, b'*' | b'?'));
+        let prefix = literals.next().unwrap_or_default().to_vec();
+        let suffix = literals.next_back().unwrap_or_default().to_vec();
         GlobKind::Wildcard {
             lower,
             min_len,
@@ -187,37 +181,16 @@ impl CompiledGlob {
         let t = text.as_bytes();
         match &self.kind {
             GlobKind::Any => true,
-            GlobKind::Exact(lit) => {
-                t.len() == lit.len()
-                    && t.iter()
-                        .zip(lit)
-                        .all(|(&a, &b)| a.to_ascii_lowercase() == b)
-            }
-            GlobKind::Prefix(pre) => {
-                t.len() >= pre.len()
-                    && t[..pre.len()]
-                        .iter()
-                        .zip(pre)
-                        .all(|(&a, &b)| a.to_ascii_lowercase() == b)
-            }
+            GlobKind::Exact(lit) => eq_ascii_lower(t, lit),
+            GlobKind::Prefix(pre) => t.len() >= pre.len() && eq_ascii_lower(&t[..pre.len()], pre),
             GlobKind::Suffix(suf) => {
-                t.len() >= suf.len()
-                    && t[t.len() - suf.len()..]
-                        .iter()
-                        .zip(suf)
-                        .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+                t.len() >= suf.len() && eq_ascii_lower(&t[t.len() - suf.len()..], suf)
             }
             GlobKind::Contains(sub) => contains_ascii_lower(t, sub),
             GlobKind::PrefixSuffix { prefix, suffix } => {
                 t.len() >= prefix.len() + suffix.len()
-                    && t[..prefix.len()]
-                        .iter()
-                        .zip(prefix)
-                        .all(|(&a, &b)| a.to_ascii_lowercase() == b)
-                    && t[t.len() - suffix.len()..]
-                        .iter()
-                        .zip(suffix)
-                        .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+                    && eq_ascii_lower(&t[..prefix.len()], prefix)
+                    && eq_ascii_lower(&t[t.len() - suffix.len()..], suffix)
             }
             GlobKind::Wildcard {
                 lower,
@@ -225,26 +198,10 @@ impl CompiledGlob {
                 prefix,
                 suffix,
             } => {
-                if t.len() < *min_len {
-                    return false;
-                }
-                if !prefix.is_empty()
-                    && !t[..prefix.len()]
-                        .iter()
-                        .zip(prefix)
-                        .all(|(&a, &b)| a.to_ascii_lowercase() == b)
-                {
-                    return false;
-                }
-                if !suffix.is_empty()
-                    && !t[t.len() - suffix.len()..]
-                        .iter()
-                        .zip(suffix)
-                        .all(|(&a, &b)| a.to_ascii_lowercase() == b)
-                {
-                    return false;
-                }
-                wildcard(lower, t, b'*', b'?', |a, b| a == b.to_ascii_lowercase())
+                t.len() >= *min_len
+                    && eq_ascii_lower(&t[..prefix.len()], prefix)
+                    && eq_ascii_lower(&t[t.len() - suffix.len()..], suffix)
+                    && wildcard(lower, t, b'*', b'?', |a, b| a == b.to_ascii_lowercase())
             }
             GlobKind::Unicode(p) => {
                 let t_chars: Vec<char> = text.to_lowercase().chars().collect();

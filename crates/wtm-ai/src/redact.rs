@@ -29,11 +29,8 @@ const SECRET_PARTS: [&str; 13] = [
 const SECRET_NAMES: [&str; 6] = ["pass", "pw", "key", "sig", "sas", "p"];
 
 /// Prefixes of well-known API keys and tokens.
-const TOKEN_PREFIXES: [&str; 28] = [
+const TOKEN_PREFIXES: [&str; 25] = [
     "sk-",
-    "sk-ant-",
-    "sk-proj-",
-    "sk-or-",
     "sk_live_",
     "sk_test_",
     "rk_live_",
@@ -557,6 +554,9 @@ mod tests {
 
     #[test]
     fn masks_well_known_tokens_and_long_blobs() {
+        for prefix in ["sk-ant-", "sk-proj-", "sk-or-"] {
+            assert_eq!(r(&format!("{prefix}abcdefghijkl")), MASK);
+        }
         let key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz";
         assert_eq!(r(&format!("run {key}")), "run [redacted]");
         assert_eq!(r("AKIAIOSFODNN7EXAMPLE"), "[redacted]");

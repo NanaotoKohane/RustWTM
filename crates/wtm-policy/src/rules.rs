@@ -263,27 +263,40 @@ impl CompiledRule {
     }
 }
 
+fn exact_name_key(name: &str) -> Option<String> {
+    if name.is_ascii() {
+        return Some(name.to_ascii_lowercase());
+    }
+    // A non-ASCII name can still lowercase to ASCII, e.g. the Kelvin sign to 'k'.
+    name.chars()
+        .all(|c| c.is_ascii() || c.to_lowercase().all(|lower| lower.is_ascii()))
+        .then(|| name.to_lowercase())
+}
+
 #[derive(Debug, Default)]
 pub struct RuleEngine {
     rules: Vec<Rule>,
     compiled: Vec<CompiledRule>,
+    need_exact_lower: bool,
     state: HashMap<(usize, Key), RuleState>,
 }
 
 impl RuleEngine {
     pub fn new(rules: Vec<Rule>) -> Self {
-        let compiled: Vec<CompiledRule> = rules.iter().map(CompiledRule::new).collect();
-        Self {
-            rules,
-            compiled,
-            state: HashMap::new(),
-        }
+        let mut engine = Self::default();
+        engine.set_rules(rules);
+        engine
     }
 
     /// Replaces the rules; state is reset because rule indices change.
     pub fn set_rules(&mut self, rules: Vec<Rule>) {
         if rules != self.rules {
             self.compiled = rules.iter().map(CompiledRule::new).collect();
+            self.need_exact_lower = self
+                .compiled
+                .iter()
+                .filter_map(|rule| rule.name.as_ref())
+                .any(|pat| pat.exact_ascii_lower().is_some());
             self.rules = rules;
             self.state.clear();
         }
@@ -337,7 +350,8 @@ impl RuleEngine {
         let dummy_pid = if self_pid == 1 { 2 } else { 1 };
         let mut name_ids: HashMap<&str, Option<usize>> = HashMap::new();
         let mut unique_names: Vec<&str> = Vec::new();
-        let mut unique_lower: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut unique_lower: Option<HashMap<String, Vec<usize>>> =
+            self.need_exact_lower.then(HashMap::new);
         let mut proc_name_id: Vec<usize> = vec![usize::MAX; procs.len()];
         for (i, p) in procs.iter().enumerate() {
             if p.pid == 0 || p.pid == 4 || p.pid == self_pid {
@@ -349,12 +363,11 @@ impl RuleEngine {
                 }
                 let id = unique_names.len();
                 unique_names.push(p.name.as_str());
-                let lower = if p.name.is_ascii() {
-                    p.name.to_ascii_lowercase()
-                } else {
-                    p.name.to_lowercase()
-                };
-                unique_lower.entry(lower).or_default().push(id);
+                if let Some(index) = &mut unique_lower
+                    && let Some(lower) = exact_name_key(&p.name)
+                {
+                    index.entry(lower).or_default().push(id);
+                }
                 Some(id)
             });
             if let Some(id) = entry {
@@ -381,8 +394,10 @@ impl RuleEngine {
             let match_all = match &compiled.name {
                 None => true,
                 Some(pat) => {
-                    if let Some(lower) = pat.exact_ascii_lower() {
-                        if let Some(ids) = unique_lower.get(lower) {
+                    if let Some(index) = &unique_lower
+                        && let Some(lower) = pat.exact_ascii_lower()
+                    {
+                        if let Some(ids) = index.get(lower) {
                             for &nid in ids {
                                 name_mask[nid] = true;
                                 touched.push(nid);
@@ -726,6 +741,22 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn exact_name_index_tracks_rule_changes() {
+        let wildcard = rule(Some("*.exe"), None, None);
+        let mut engine = RuleEngine::new(vec![wildcard.clone()]);
+        assert!(!engine.need_exact_lower);
+
+        engine.set_rules(vec![wildcard.clone(), rule(Some("k.exe"), None, None)]);
+        assert!(engine.need_exact_lower);
+        assert_eq!(exact_name_key("K.EXE").as_deref(), Some("k.exe"));
+        assert_eq!(exact_name_key("\u{212A}.exe").as_deref(), Some("k.exe"));
+        assert_eq!(exact_name_key("ÇAY.exe"), None);
+
+        engine.set_rules(vec![wildcard]);
+        assert!(!engine.need_exact_lower);
     }
 
     #[test]
