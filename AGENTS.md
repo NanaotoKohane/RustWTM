@@ -1,9 +1,21 @@
 # Agent rules
 
-Read `CLAUDE.md` first; its rules bind every agent working in this repository.
+These rules bind every agent working in this repository. The one below must never be broken.
 
-The one that must never be broken: tests and audit proofs run on the
-developer's own Windows machine, so no code may starve the host of address
-space, memory, handles, threads or kernel pool. Such a proof crashed Windows
-three times. Prove failure paths through a seam in the code instead, and ask
-before anything that needs real exhaustion (it may only run in a VM).
+## Never starve the host
+
+Tests and audit proofs run on the developer's own Windows machine. Never write
+or run code that exhausts a system resource: address space (huge thread stacks,
+giant reservations), commit or physical memory, handles, threads, kernel pool,
+ETW loggers.
+
+A proof that reserved nearly the whole address space as thread stacks to make
+`CreateThread` fail crashed Windows three times (bugcheck 0x1A / 0x3453 while
+the test process was torn down).
+
+To prove a failure path, inject the failure through a seam in the code (a
+spawn or allocation function passed in, as `run_client` in
+`crates/wtm-service/src/ipc_server.rs` does). If real exhaustion is the only
+way, stop and ask; it may only run in a VM.
+
+Pass these rules on in the prompt of every subagent or audit worker.
